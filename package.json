@@ -18,7 +18,6 @@
     "url": "git+https://github.com/DrozmotiX/ioBroker.tado.git"
   },
   "dependencies": {
-    "@esm2cjs/is-online": "^10.0.0",
     "@iobroker/adapter-core": "^3.4.3",
     "axios": "^1.21.1",
     "iobroker-jsonexplorer": "^0.2.2",
