@@ -77,6 +77,7 @@ If your setup is not working, please raise a [ticket](https://github.com/Drozmot
 * (DutchmanNL) Maintenance: raise Node.js to 22, modernise CI and release tooling, update dependencies, resolve repository checker findings
 * (HGlab01) add attribute 'ownerName'
 * (HGlab01) bump axios to 1.20.0
+* (gogfried) fix crash when the internet connection drops: replace `is-online` by a request to the tado cloud with a time limit (#1230)
 
 ### 0.8.5 (2026-06-19)
 * (HGlab01) improve code quality
