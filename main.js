@@ -4,18 +4,87 @@ const utils = require('@iobroker/adapter-core');
 const TadoApi = require('./lib/tadoApi.js');
 const jsonExplorer = require('iobroker-jsonexplorer');
 const state_attr = require(`${__dirname}/lib/state_attr.js`); // Load attribute library
-const isOnline = require('@esm2cjs/is-online').default;
+const dns = require('node:dns').promises;
+const https = require('node:https');
 const axios = require('axios');
 const { version } = require('./package.json');
-const debounce = require('lodash.debounce');
 
 const TOKEN_EXPIRATION_WINDOW = 10;
-const TOKEN_API_TIMEOUT = 10000; //10s
+const TOKEN_API_TIMEOUT = 10000; // 10s
 const TOKEN_BASE_URL = `https://login.tado.com/oauth2`;
 const TADO_X_URL = `https://hops.tado.com`;
 const CLIENT_ID = `1bb50063-6b0c-4d11-bd99-387f4a91cc46`;
-const DEBOUNCE_TIME = 750; //750ms debouncing (waiting if further calls come in and just execute the last one)
-const DELAY_AFTER_CALL = 300; //300ms pause between api calls
+const DEBOUNCE_TIME = 750; // 750ms debouncing (waiting if further calls come in and just execute the last one)
+const DELAY_AFTER_CALL = 300; // 300ms pause between api calls
+
+
+/**
+ * Performs a dependency-free connectivity check.
+ *
+ * The previous @esm2cjs/is-online implementation uses got/p-cancelable. Under
+ * retry/timeout races that dependency can attach an onCancel handler after its
+ * promise has already settled, producing an unhandled rejection that terminates
+ * the adapter process. A native DNS lookup has no cancellable-promise layer.
+ *
+ * @returns {Promise<boolean>}
+ */
+async function legacyIsOnline() {
+    try {
+        await dns.lookup('login.tado.com');
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Creates a keyed async debouncer. All callers for a key are settled with the
+ * result of the latest invocation. Calls for different homes/rooms stay
+ * independent.
+ *
+ * lodash.debounce only retains the latest argument list. When resolve/reject
+ * callbacks are passed as arguments, promises belonging to superseded calls
+ * remain pending forever. This implementation keeps every waiter.
+ *
+ * @param {( ...args: any[]) => Promise<any>} worker
+ * @param {number} waitMs
+ */
+function createKeyedAsyncDebouncer(worker, waitMs) {
+    const pending = new Map();
+
+    const invoke = (key, ...args) =>
+        new Promise((resolve, reject) => {
+            let entry = pending.get(key);
+            if (!entry) {
+                entry = { timer: null, args, waiters: [] };
+                pending.set(key, entry);
+            }
+            entry.args = args;
+            entry.waiters.push({ resolve, reject });
+            if (entry.timer) {
+                clearTimeout(entry.timer);
+            }
+            entry.timer = setTimeout(async () => {
+                pending.delete(key);
+                try {
+                    const result = await worker(...entry.args);
+                    for (const waiter of entry.waiters) waiter.resolve(result);
+                } catch (error) {
+                    for (const waiter of entry.waiters) waiter.reject(error);
+                }
+            }, waitMs);
+        });
+
+    invoke.cancel = () => {
+        for (const entry of pending.values()) {
+            if (entry.timer) clearTimeout(entry.timer);
+            for (const waiter of entry.waiters) waiter.resolve(undefined);
+        }
+        pending.clear();
+    };
+
+    return invoke;
+}
 
 const axiosInstanceToken = axios.create({
     timeout: TOKEN_API_TIMEOUT,
@@ -24,46 +93,47 @@ const axiosInstanceToken = axios.create({
 
 let polling; // Polling timer
 let outdated = {
-    //${homeId}.Mobile_Devices
+    // ${homeId}.Mobile_Devices
     manageMobileDevices: {
         isOutdated: false,
         lastUpdate: 0,
         intervall: 60,
     },
-    //${homeId}.Weather
+    // ${homeId}.Weather
     manageWeather: {
         isOutdated: false,
         lastUpdate: 0,
         intervall: 10,
     },
-    //${homeId}.Rooms
+    // ${homeId}.Rooms
     manageZones: {
         isOutdated: false,
         lastUpdate: 0,
         intervall: 60,
     },
-    //${homeId}.Rooms.${zoneId}.devices.${deviceId}.offset
+    // ${homeId}.Rooms.${zoneId}.devices.${deviceId}.offset
     manageTemperatureOffset: {
         isOutdated: false,
         lastUpdate: 0,
         intervall: 60 * 24,
     },
-    //${homeId}.Rooms.${zoneId}.timeTables
+    // ${homeId}.Rooms.${zoneId}.timeTables
     manageTimeTables: {
         isOutdated: false,
         lastUpdate: 0,
         intervall: 60 * 24,
     },
-    //${homeId}.Rooms.${zoneId}.awayConfig
+    // ${homeId}.Rooms.${zoneId}.awayConfig
     manageAwayConfiguration: {
         isOutdated: false,
         lastUpdate: 0,
         intervall: 60 * 24,
     },
-    //${homeId}.Home.state
+    // ${homeId}.Home.state
     manageHomeState: {
         isOutdated: false,
-        lastUpdate: 60,
+        lastUpdate: 0,
+        intervall: 60,
     },
 };
 
@@ -90,78 +160,302 @@ class Tado extends utils.Adapter {
         this.retryCount = 0;
         this.apiCallinExecution = false;
         this.intervall_time = 60 * 1000;
-        this.oldStatesVal = [];
+        this.oldStatesVal = {};
         this.isTadoX = false;
+        this.connectivityState = true;
+        this.isShuttingDown = false;
+        this.connectivityCheckPromise = null;
+        this._pendingConnectivityDelays = new Set();
+        this._connectivityAbortController = null;
         this.numberOfCalls = { day: new Date().getDate(), calls: 0 };
-        //data objects
+        // data objects
         this.getMeData = null;
         this.homeData = null;
         this.zonesData = {};
         this.timeTablesData = {};
         this.awayConfigurationData = {};
         this.roomCapabilities = {};
-        //token
+        // token
         this.device_code = '';
         this.uri4token = '';
         this.accessToken = {};
         this.refreshTokenInProgress = false;
         this.shouldRefreshToken = false;
+        this.refreshTokenPromise = null;
 
-        this.api = new TadoApi(this, DELAY_AFTER_CALL); //pause between calls
-        this.debouncedSetZoneOverlay = debounce(
-            (homeId, zoneId, config, resolve, reject) => {
-                this._setZoneOverlay(homeId, zoneId, config).then(resolve).catch(reject);
-            },
-            DEBOUNCE_TIME, // debouncing (waiting if further calls come in and just execute the last one)
+        this.api = new TadoApi(this, DELAY_AFTER_CALL); // pause between calls
+        this.debouncedSetZoneOverlay = createKeyedAsyncDebouncer(
+            (homeId, zoneId, config) => this._setZoneOverlay(homeId, zoneId, config),
+            DEBOUNCE_TIME,
         );
-        this.debouncedSetManualControlTadoX = debounce(
-            (homeId, roomId, power, temperature, terminationMode, boostMode, durationInSeconds, resolve, reject) => {
-                this._setManualControlTadoX(homeId, roomId, power, temperature, terminationMode, boostMode, durationInSeconds)
-                    .then(resolve)
-                    .catch(reject);
-            },
+        this.debouncedSetManualControlTadoX = createKeyedAsyncDebouncer(
+            (homeId, roomId, power, temperature, terminationMode, boostMode, durationInSeconds) =>
+                this._setManualControlTadoX(homeId, roomId, power, temperature, terminationMode, boostMode, durationInSeconds),
             DEBOUNCE_TIME,
         );
     }
+    delay(ms) {
+        return new Promise(resolve => {
+            let settled = false;
 
+            const timer = this.setTimeout(() => {
+                if (settled) {
+                    return;
+                }
+
+                settled = true;
+                this._pendingConnectivityDelays.delete(cancel);
+                resolve(true);
+            }, ms);
+
+            const cancel = () => {
+                if (settled) {
+                    return;
+                }
+
+                settled = true;
+                this.clearTimeout(timer);
+                this._pendingConnectivityDelays.delete(cancel);
+                resolve(false);
+            };
+
+            this._pendingConnectivityDelays.add(cancel);
+
+            if (this.isShuttingDown) {
+                cancel();
+            }
+        });
+    }
+
+    async checkHttpsReachability(host, timeoutMs = 5000, signal) {
+        if (signal?.aborted) {
+            return {
+                success: false,
+                error: 'ABORTED',
+            };
+        }
+
+        return new Promise(resolve => {
+            let settled = false;
+            let abortHandler;
+
+            const finish = result => {
+                if (settled) {
+                    return;
+                }
+
+                settled = true;
+
+                if (signal && abortHandler) {
+                    signal.removeEventListener(
+                        'abort',
+                        abortHandler,
+                    );
+                }
+
+                req.removeAllListeners('timeout');
+                req.removeAllListeners('error');
+
+                resolve(result);
+            };
+
+            const req = https.request(
+                {
+                    host,
+                    port: 443,
+                    method: 'HEAD',
+                    path: '/',
+                    timeout: timeoutMs,
+                    agent: false,
+                    headers: {
+                        Connection: 'close',
+                    },
+                },
+                res => {
+                    res.resume();
+
+                    finish({
+                        success: true,
+                        statusCode: res.statusCode,
+                    });
+                },
+            );
+
+            req.on('timeout', () => {
+                req.destroy();
+
+                finish({
+                    success: false,
+                    error: 'TIMEOUT',
+                });
+            });
+
+            req.on('error', error => {
+                finish({
+                    success: false,
+                    error: error.code || error.message,
+                });
+            });
+
+            if (signal) {
+                abortHandler = () => {
+                    req.destroy();
+
+                    finish({
+                        success: false,
+                        error: 'ABORTED',
+                    });
+                };
+
+                signal.addEventListener(
+                    'abort',
+                    abortHandler,
+                    { once: true },
+                );
+            }
+
+            req.end();
+        });
+    }
+
+    async _isOnlineInternal() {
+        const hosts = [
+            'login.tado.com',
+            'hops.tado.com',
+        ];
+
+        this._connectivityAbortController =
+            new AbortController();
+
+        const signal =
+            this._connectivityAbortController.signal;
+
+        for (let attempt = 1; attempt <= 3; attempt++) {
+            if (this.isShuttingDown) {
+                return false;
+            }
+
+            for (const host of hosts) {
+                try {
+                    const dnsResult =
+                        await dns.lookup(host);
+
+                    if (this.isShuttingDown) {
+                        return false;
+                    }
+
+                    this.log.debug(
+                        `[Connectivity] DNS OK: ${host} -> ${dnsResult.address}`,
+                    );
+
+                    const httpsResult =
+                        await this.checkHttpsReachability(
+                            host,
+                            5000,
+                            signal,
+                        );
+
+                    if (this.isShuttingDown) {
+                        return false;
+                    }
+
+                    this.log.debug(
+                        `[Connectivity] HTTPS OK: ${host} -> ${httpsResult.statusCode}`,
+                    );
+
+                    if (httpsResult.success) {
+                        this.connectivityState = true;
+                        return true;
+                    }
+                } catch (error) {
+                    this.log.debug(
+                        `[Connectivity] DNS FAILED: ${host} (${error.code || error.message})`,
+                    );
+                }
+            }
+
+            if (attempt < 3) {
+                const completed =
+                    await this.delay(
+                        1000 * Math.pow(2, attempt - 1),
+                    );
+
+                if (!completed) {
+                    return false;
+                }
+            }
+        }
+
+        if (!this.isShuttingDown) {
+            this.connectivityState = false;
+        }
+
+        return false;
+    }
+
+    async isOnline() {
+        if (this.connectivityCheckPromise) {
+            return this.connectivityCheckPromise;
+        }
+
+        this.connectivityCheckPromise =
+            this._isOnlineInternal();
+
+        try {
+            return await this.connectivityCheckPromise;
+        } finally {
+            this.connectivityCheckPromise = null;
+        }
+    }
     /**
      * Is called when databases are connected and adapter received configuration.
      */
     async onReady() {
-        jsonExplorer.sendVersionInfo(version);
-        this.log.info(`Started with JSON-Explorer version ${jsonExplorer.version}`);
+        try {
+            jsonExplorer.sendVersionInfo(version);
+            this.log.info(`Started with JSON-Explorer version ${jsonExplorer.version}`);
 
-        //read config
-        this.intervall_time = Math.max(30, this.config.intervall) * 1000;
-        this.logCalls = this.config.logCalls || false;
-        this.logCallsDetail = this.config.logCallsDetail || false;
-        this.intervall_time = Math.max(60, this.config.standard || 60) * 1000;
-        outdated.manageMobileDevices.intervall = (this.config.mobildevices || 0) * 60 * 1000;
-        outdated.manageWeather.intervall = (this.config.weather || 0) * 60 * 1000;
-        outdated.manageZones.intervall = (this.config.zones || 0) * 60 * 1000;
-        outdated.manageTemperatureOffset.intervall = (this.config.temperatureOffset || 0) * 60 * 1000;
-        outdated.manageHomeState.intervall = (this.config.homeState || 0) * 60 * 1000;
-        outdated.manageAwayConfiguration.intervall = (this.config.awayConfiguration || 0) * 60 * 1000;
-        outdated.manageTimeTables.intervall = (this.config.timeTables || 0) * 60 * 1000;
+            // read config
+            this.logCalls = this.config.logCalls || false;
+            this.logCallsDetail = this.config.logCallsDetail || false;
+            this.intervall_time = Math.max(60, Number(this.config.standard) || Number(this.config.intervall) || 60) * 1000;
+            outdated.manageMobileDevices.intervall = (Number(this.config.mobildevices) || 0) * 60 * 1000;
+            outdated.manageWeather.intervall = (Number(this.config.weather) || 0) * 60 * 1000;
+            outdated.manageZones.intervall = (Number(this.config.zones) || 0) * 60 * 1000;
+            outdated.manageTemperatureOffset.intervall = (Number(this.config.temperatureOffset) || 0) * 60 * 1000;
+            outdated.manageHomeState.intervall = (Number(this.config.homeState) || 0) * 60 * 1000;
+            outdated.manageAwayConfiguration.intervall = (Number(this.config.awayConfiguration) || 0) * 60 * 1000;
+            outdated.manageTimeTables.intervall = (Number(this.config.timeTables) || 0) * 60 * 1000;
 
-        for (let key in outdated) {
-            if (outdated[key].intervall === 0) {
-                outdated[key].intervall = 999999999999999;
+            for (let key in outdated) {
+                if (outdated[key].intervall === 0) {
+                    outdated[key].intervall = 999999999999999;
+                }
+                this.debugLog(`${key}: ${outdated[key].intervall}`);
             }
-            this.debugLog(`${key}: ${outdated[key].intervall}`);
-        }
 
-        const tokenObject = await this.getObjectAsync('_config');
-        this.debugLog(`T-Object from config is${JSON.stringify(tokenObject)}`);
-        this.accessToken = tokenObject && tokenObject.native && tokenObject.native.tokenSet ? tokenObject.native.tokenSet : null;
-        this.debugLog(`accessT is ${JSON.stringify(this.accessToken)}`);
-        if (this.accessToken == null) {
-            this.accessToken = {};
-            this.accessToken.token = {};
-            this.accessToken.token.refresh_token = '';
+            const tokenObject = await this.getObjectAsync('_config');
+            this.debugLog(`T-Object from config is ${JSON.stringify(tokenObject)}`);
+            this.accessToken = tokenObject && tokenObject.native && tokenObject.native.tokenSet ? tokenObject.native.tokenSet : null;
+            this.debugLog(`accessT is ${JSON.stringify(this.accessToken)}`);
+            if (!this.accessToken || typeof this.accessToken !== 'object') {
+                this.accessToken = {};
+            }
+            if (!this.accessToken.token || typeof this.accessToken.token !== 'object') {
+                this.accessToken.token = {};
+            }
+            if (!this.accessToken.token.refresh_token) {
+                this.accessToken.token.refresh_token = '';
+            }
+
+            await this._safeStateSetCreate('info.connection', 'connection', false);
+            await this.connect();
+        } catch (error) {
+            this.log.error(`Issue in onReady(): ${error?.stack || error?.message || error}`);
+            if (error instanceof Error) {
+                await this.errorHandling(error);
+            }
         }
-        await jsonExplorer.stateSetCreate('info.connection', 'connection', false);
-        await this.connect();
     }
 
     async onMessage(msg) {
@@ -169,12 +463,12 @@ class Tado extends utils.Adapter {
             if (typeof msg === 'object' && msg.command) {
                 switch (msg.command) {
                     case 'auth1': {
-                        this.debugLog(`Received t_o_k_e_n creation Step 1 message`);
+                        this.debugLog(`Received token creation Step 1 message`);
                         axiosInstanceToken
-                            .post(`/device_authorize?client_id=${CLIENT_ID}&scope=offline_access`, {})
+                            .post(`/device_authorize?client_id=${CLIENT_ID}&scope=offline_access`, null)
                             .then(responseRaw => {
                                 let response = responseRaw.data;
-                                this.log.debug(`Response t_o_k_e_n Step 1 is ${JSON.stringify(response)}`);
+                                this.log.debug(`Response token Step 1 is ${JSON.stringify(response)}`);
                                 this.device_code = response.device_code;
                                 this.uri4token = response.verification_uri_complete;
                                 msg.callback &&
@@ -185,43 +479,42 @@ class Tado extends utils.Adapter {
                                         msg.callback,
                                     );
                                 this.log.info(`Copy address in your browser and proceed ${this.uri4token}`);
-                                this.debugLog('t_o_k_e_n Step 1 done');
+                                this.debugLog('token Step 1 done');
                             })
-                            .catch(error => {
+                            .catch(async error => {
                                 this.log.error(`Error at token creation Step 1 ${error}`);
-                                console.error(`Error at t_o_k_e_n creation Step 1 ${error}`);
                                 if (error?.response?.data) {
-                                    console.error(`${error} with response ${JSON.stringify(error.response.data)}`);
                                     this.log.error(`${error} with response ${JSON.stringify(error.response.data)}`);
                                 }
-                                if (error.message) {
+                                if (error?.message) {
                                     error.message = `CreateT Step1 failed: ${error.message}`;
                                 }
-                                this.errorHandling(error);
+                                if (error instanceof Error) {
+                                    await this.errorHandling(error);
+                                }
                             });
                         break;
                     }
                     case 'auth2': {
-                        this.debugLog(`Received t_o_k_e_n step 2 message`);
+                        this.debugLog(`Received token step 2 message`);
                         if (!this.device_code) {
-                            this.log.error('Step 1 was not executed, but step 2 startet! Please start/restart with Step 1.');
+                            this.log.error('Step 1 was not executed, but step 2 started! Please start/restart with Step 1.');
                             break;
                         }
-                        const uri = `/token?client_id=${CLIENT_ID}&device_code=${this.device_code}&grant_type=urn:ietf:params:oauth:grant-type:device_code`;
-                        this.debugLog(`t_o_k_e_n Step 2 Url is ${uri}`);
+                        const uri = `/token?client_id=${CLIENT_ID}&device_code=${encodeURIComponent(this.device_code)}&grant_type=urn:ietf:params:oauth:grant-type:device_code`;
+                        this.debugLog(`token Step 2 Url is /token?client_id=${CLIENT_ID}&device_code=***&grant_type=urn:ietf:params:oauth:grant-type:device_code`);
                         axiosInstanceToken
-                            .post(uri, {})
+                            .post(uri, null)
                             .then(async responseRaw => {
-                                this.debugLog(`Response t_o_k_e_n Step 2 is ${JSON.stringify(responseRaw.data)}`);
+                                this.debugLog(`Response token Step 2 is ${JSON.stringify(responseRaw.data)}`);
                                 await this.manageNewToken(responseRaw.data);
                                 msg.callback && this.sendTo(msg.from, msg.command, { error: `Done! Adapter starts now...` }, msg.callback);
                                 this.log.info(`Token process done! Adapter starts now...`);
-                                this.debugLog('t_o_k_e_n Step 2 done');
+                                this.debugLog('token Step 2 done');
                                 await this.connect();
                             })
-                            .catch(error => {
+                            .catch(async error => {
                                 this.log.error(`Error at token creation Step 2 ${error}`);
-                                console.error(`Error at t_o_k_e_n creation Step 2 ${error}`);
                                 if (error?.response?.data) {
                                     let message = JSON.stringify(error.response.data);
                                     if (message.includes('authorization_pending')) {
@@ -230,13 +523,14 @@ class Tado extends utils.Adapter {
                                         );
                                         return;
                                     }
-                                    console.error(`${error} with response ${JSON.stringify(error.response.data)}`);
                                     this.log.error(`${error} with response ${JSON.stringify(error.response.data)}`);
                                 }
-                                if (error.message) {
+                                if (error?.message) {
                                     error.message = `CreateT Step2 failed: ${error.message}`;
                                 }
-                                this.errorHandling(error);
+                                if (error instanceof Error) {
+                                    await this.errorHandling(error);
+                                }
                             });
                         break;
                     }
@@ -245,7 +539,7 @@ class Tado extends utils.Adapter {
         } catch (error) {
             this.log.error(`Issue at token process: ${error}`);
             if (error instanceof Error) {
-                this.errorHandling(error);
+                await this.errorHandling(error);
             }
         }
     }
@@ -256,8 +550,27 @@ class Tado extends utils.Adapter {
      * @param {() => void} callback
      */
     onUnload(callback) {
+        this.isShuttingDown = true;
+
+        if (this._connectivityAbortController) {
+            this._connectivityAbortController.abort();
+        }
+
+        for (const cancel of [
+            ...this._pendingConnectivityDelays,
+        ]) {
+            cancel();
+        }
+
+        this._pendingConnectivityDelays.clear();
+
         try {
-            //this.resetTimer();
+            if (polling) {
+                this.clearTimeout(polling);
+                polling = null;
+            }
+            this.debouncedSetZoneOverlay?.cancel?.();
+            this.debouncedSetManualControlTadoX?.cancel?.();
             this.log.info('cleaned everything up...');
             callback();
         } catch {
@@ -291,9 +604,11 @@ class Tado extends utils.Adapter {
             ]);
 
             const set_boostMode = getStateValue(boostMode, false, toBoolean);
-            const set_remainingTimeInSeconds = getStateValue(remainingTimeInSeconds, 1800, val => parseInt(val.toString()));
-            const set_temp = getStateValue(temperature, 20, val => parseFloat(val.toString()));
-            const set_NextTimeBlockStartExists = getStateValue(nextTimeBlockStart, false, () => true); //return always true if exists
+            const parsedRemaining = getStateValue(remainingTimeInSeconds, 1800, val => parseInt(val.toString(), 10));
+            const set_remainingTimeInSeconds = Number.isNaN(parsedRemaining) ? 1800 : parsedRemaining;
+            const parsedTemp = getStateValue(temperature, 20, val => parseFloat(val.toString()));
+            const set_temp = Number.isNaN(parsedTemp) ? 20 : parsedTemp;
+            const set_NextTimeBlockStartExists = getStateValue(nextTimeBlockStart, false, () => true); // return always true if exists
             let set_power = getStateValue(power, 'OFF', val => val.toString().toUpperCase());
             let set_terminationMode = getStateValue(mode, 'NO_OVERLAY', val => val.toString().toUpperCase());
             let offSet, deviceID;
@@ -328,7 +643,7 @@ class Tado extends utils.Adapter {
                         set_remainingTimeInSeconds,
                     );
                     if (set_power == 'OFF') {
-                        jsonExplorer.stateSetCreate(`${homeId}.Rooms.${roomId}.setting.temperature.value`, 'value', null);
+                        await this._safeStateSetCreate(`${homeId}.Rooms.${roomId}.setting.temperature.value`, 'value', null);
                     }
                     break;
 
@@ -360,32 +675,32 @@ class Tado extends utils.Adapter {
                 case 'boost':
                     if (state.val == true) {
                         await this.setBoostTadoX(homeId);
-                        await jsonExplorer.sleep(1000);
-                        this.create_state(id, 'boost', false);
+                        await this._safeSleep(1000);
+                        await this.create_state(id, 'boost', false);
                     }
                     break;
 
                 case 'resumeScheduleHome':
                     if (state.val == true) {
                         await this.setResumeHomeScheduleTadoX(homeId);
-                        await jsonExplorer.sleep(1000);
-                        this.create_state(id, 'resumeScheduleHome', false);
+                        await this._safeSleep(1000);
+                        await this.create_state(id, 'resumeScheduleHome', false);
                     }
                     break;
 
                 case 'resumeScheduleRoom':
                     if (state.val == true) {
                         await this.setResumeRoomScheduleTadoX(homeId, roomId);
-                        await jsonExplorer.sleep(1000);
-                        this.create_state(id, 'resumeScheduleRoom', false);
+                        await this._safeSleep(1000);
+                        await this.create_state(id, 'resumeScheduleRoom', false);
                     }
                     break;
 
                 case 'allOff':
                     if (state.val == true) {
                         await this.setAllOffTadoX(homeId);
-                        await jsonExplorer.sleep(1000);
-                        this.create_state(id, 'allOff', false);
+                        await this._safeSleep(1000);
+                        await this.create_state(id, 'allOff', false);
                     }
                     break;
 
@@ -417,23 +732,27 @@ class Tado extends utils.Adapter {
                         set_remainingTimeInSeconds,
                     );
                     break;
+
                 case 'temperatureOffset':
                     if (state.val == null) {
                         this.log.warn('No valid value for offset found, ignored!');
                         break;
                     }
                     offSet = parseFloat(String(state.val));
+                    if (Number.isNaN(offSet)) {
+                        this.log.warn(`Invalid numeric value '${state.val}' for offset, ignored!`);
+                        break;
+                    }
                     deviceID = beforeStatename;
                     this.debugLog(`Offset new is ${offSet}`);
                     this.debugLog(`DeviceId is ${deviceID}`);
-                    this.setOffSetTadoX(homeId, deviceID, offSet);
+                    await this.setOffSetTadoX(homeId, deviceID, offSet);
                     break;
             }
         } catch (error) {
             this.log.error(`Issue at state change (TadoX): ${error}`);
-            console.error(`Issue at state change (TadoX): ${error}`);
             if (error instanceof Error) {
-                this.errorHandling(error);
+                await this.errorHandling(error);
             }
         }
     }
@@ -455,6 +774,10 @@ class Tado extends utils.Adapter {
                 try {
                     this.debugLog('GETS INTERESSTING!!!');
                     const idSplitted = id.split('.');
+                    if (idSplitted.length < 4) {
+                        this.debugLog(`Ignoring state change for short/system ID '${id}'`);
+                        return;
+                    }
                     const homeId = idSplitted[2];
                     const zoneId = idSplitted[4];
                     const deviceId = idSplitted[6];
@@ -474,7 +797,7 @@ class Tado extends utils.Adapter {
                         try {
                             meterReadings = JSON.parse(String(state.val));
                         } catch (error) {
-                            this.log.error(`'${state.val}' is not a valide JSON for meterReadings - ${error}`);
+                            this.log.error(`'${state.val}' is not a valid JSON for meterReadings - ${error}`);
                             return;
                         }
                         if (meterReadings.date && meterReadings.reading) {
@@ -494,21 +817,29 @@ class Tado extends utils.Adapter {
                             return;
                         }
                     } else if (statename == 'offsetCelsius') {
-                        let set_offset = getStateValue(state, 0, parseFloat);
+                        let set_offset = getStateValue(state, 0, val => parseFloat(String(val)));
+                        if (Number.isNaN(set_offset)) {
+                            this.log.warn(`Invalid numeric value '${state.val}' for offsetCelsius, ignored!`);
+                            return;
+                        }
                         this.debugLog(`Offset changed for device '${deviceId}' in home '${homeId}' to value '${set_offset}'`);
-                        this.setTemperatureOffset(homeId, zoneId, deviceId, set_offset);
+                        await this.setTemperatureOffset(homeId, zoneId, deviceId, set_offset);
                     } else if (statename == 'childLockEnabled') {
                         let set_childLockEnabled = getStateValue(state, false, toBoolean);
                         this.debugLog(`ChildLockEnabled changed for device '${deviceId}' in home '${homeId}' to value '${set_childLockEnabled}'`);
-                        this.setChildLock(homeId, zoneId, deviceId, set_childLockEnabled);
+                        await this.setChildLock(homeId, zoneId, deviceId, set_childLockEnabled);
                     } else if (statename == 'tt_id') {
-                        let set_tt_id = getStateValue(state, 0, parseInt);
+                        let set_tt_id = getStateValue(state, 0, val => parseInt(String(val), 10));
+                        if (Number.isNaN(set_tt_id)) {
+                            this.log.warn(`Invalid numeric value '${state.val}' for tt_id, ignored!`);
+                            return;
+                        }
                         this.debugLog(`TimeTable changed for room '${zoneId}' in home '${homeId}' to value '${set_tt_id}'`);
-                        this.setActiveTimeTable(homeId, zoneId, set_tt_id);
+                        await this.setActiveTimeTable(homeId, zoneId, set_tt_id);
                     } else if (statename == 'presence') {
                         let set_presence = getStateValue(state, 'HOME', val => val.toString().toUpperCase());
                         this.debugLog(`Presence changed in home '${homeId}' to value '${set_presence}'`);
-                        this.setPresenceLock(homeId, set_presence);
+                        await this.setPresenceLock(homeId, set_presence);
                     } else if (statename == 'masterswitch') {
                         let set_masterswitch = getStateValue(state, 'unknown', val => val.toString().toUpperCase());
                         this.debugLog(`Masterswitch changed in home '${homeId}' to value '${set_masterswitch}'`);
@@ -540,6 +871,10 @@ class Tado extends utils.Adapter {
                             timeoutInSeconds: set_openWindowDetectionTimeoutInSeconds,
                         });
                     } else {
+                        if (!zoneId) {
+                            this.debugLog(`Ignoring unhandled non-zone state change '${id}'`);
+                            return;
+                        }
                         const [type, temperature, mode, power, durationInSeconds, nextTimeBlockStart] = await Promise.all([
                             this.getStateAsync(`${homeId}.Rooms.${zoneId}.setting.type`),
                             this.getStateAsync(`${homeId}.Rooms.${zoneId}.setting.temperature.celsius`),
@@ -552,11 +887,13 @@ class Tado extends utils.Adapter {
                         let acMode, fanLevel, horizontalSwing, verticalSwing, fanSpeed, swing, light;
 
                         const set_type = getStateValue(type, 'HEATING', val => val.toString().toUpperCase());
-                        const set_durationInSeconds = getStateValue(durationInSeconds, 1800, parseInt);
-                        let set_temp = getStateValue(temperature, 20, val => parseFloat(val.toString()));
+                        const parsedDuration = getStateValue(durationInSeconds, 1800, val => parseInt(val.toString(), 10));
+                        const set_durationInSeconds = Number.isNaN(parsedDuration) ? 1800 : parsedDuration;
+                        const parsedTemp = getStateValue(temperature, 20, val => parseFloat(val.toString()));
+                        let set_temp = Number.isNaN(parsedTemp) ? 20 : parsedTemp;
                         let set_power = getStateValue(power, 'OFF', val => val.toString().toUpperCase());
                         let set_mode = getStateValue(mode, 'NO_OVERLAY', val => val.toString().toUpperCase());
-                        const set_NextTimeBlockStartExists = getStateValue(nextTimeBlockStart, false, () => true); //return always true if exists
+                        const set_NextTimeBlockStartExists = getStateValue(nextTimeBlockStart, false, () => true); // return always true if exists
 
                         if (set_type == 'AIR_CONDITIONING') {
                             [acMode, fanSpeed, fanLevel, horizontalSwing, verticalSwing, swing, light] = await Promise.all([
@@ -605,10 +942,15 @@ class Tado extends utils.Adapter {
                                 await this.setClearZoneOverlay(homeId, zoneId);
                                 break;
 
-                            case 'fahrenheit': //do the same as with celsius but just convert to celsius
+                            case 'fahrenheit': // do the same as with celsius but just convert to celsius
                             case 'celsius':
                                 if (statename == 'fahrenheit') {
-                                    set_temp = Math.round((5 / 9) * (Number(state.val) - 32) * 10) / 10;
+                                    const fahrenheitVal = Number(state.val);
+                                    if (Number.isNaN(fahrenheitVal)) {
+                                        this.log.warn(`Invalid numeric value '${state.val}' for fahrenheit, ignored!`);
+                                        break;
+                                    }
+                                    set_temp = Math.round((5 / 9) * (fahrenheitVal - 32) * 10) / 10;
                                 }
                                 if (set_mode == 'NO_OVERLAY') {
                                     if (set_NextTimeBlockStartExists) {
@@ -693,9 +1035,8 @@ class Tado extends utils.Adapter {
                     this.debugLog(`state ${id} changed: ${state.val} (ack = ${state.ack})`);
                 } catch (error) {
                     this.log.error(`Issue at state change: ${error}`);
-                    console.error(`Issue at state change: ${error}`);
                     if (error instanceof Error) {
-                        this.errorHandling(error);
+                        await this.errorHandling(error);
                     }
                 }
             } else {
@@ -719,9 +1060,16 @@ class Tado extends utils.Adapter {
      * @param {number} durationInSeconds
      */
     async setManualControlTadoX(homeId, roomId, power, temperature, terminationMode, boostMode, durationInSeconds) {
-        return new Promise((resolve, reject) => {
-            this.debouncedSetManualControlTadoX(homeId, roomId, power, temperature, terminationMode, boostMode, durationInSeconds, resolve, reject);
-        });
+        return this.debouncedSetManualControlTadoX(
+            `${homeId}:${roomId}`,
+            homeId,
+            roomId,
+            power,
+            temperature,
+            terminationMode,
+            boostMode,
+            durationInSeconds,
+        );
     }
 
     /**
@@ -735,12 +1083,11 @@ class Tado extends utils.Adapter {
      */
     async _setManualControlTadoX(homeId, roomId, power, temperature, terminationMode, boostMode, durationInSeconds) {
         try {
-            //{`"setting`":{`"power`":`"ON`",`"isBoost`":false,`"temperature`":{`"value`":18.5,`"valueRaw`":18.52,`"precision`":0.1}},`"termination`":{`"type`":`"NEXT_TIME_BLOCK`"}}
             if (power != 'ON' && power != 'OFF') {
                 throw new Error(`Power has value ${power} but should have the value 'ON' or 'OFF'.`);
             }
             if (terminationMode != 'NEXT_TIME_BLOCK' && terminationMode != 'MANUAL' && terminationMode != 'TIMER') {
-                throw new Error(`TerminationMode has value ${terminationMode} but should have 'NEXT_TIMEBLOCK' or 'MANUAL' or 'TIMER'.`);
+                throw new Error(`TerminationMode has value ${terminationMode} but should have 'NEXT_TIME_BLOCK' or 'MANUAL' or 'TIMER'.`);
             }
             temperature = Math.round(temperature * 10) / 10;
 
@@ -768,9 +1115,8 @@ class Tado extends utils.Adapter {
             await this.manageRoomStatesTadoX(homeId, roomId);
         } catch (error) {
             this.log.error(`Issue at setManualControlTadoX(): '${error}'`);
-            console.error(`Issue at setManualControlTadoX(): '${error}'`);
             if (error instanceof Error) {
-                this.errorHandling(error);
+                await this.errorHandling(error);
             }
         }
     }
@@ -796,9 +1142,8 @@ class Tado extends utils.Adapter {
             await this.manageRoomsTadoX(homeId);
         } catch (error) {
             this.log.error(`Issue at setOffSetTadoX(): '${error}'`);
-            console.error(`Issue at setOffSetTadoX(): '${error}'`);
             if (error instanceof Error) {
-                this.errorHandling(error);
+                await this.errorHandling(error);
             }
         }
     }
@@ -814,9 +1159,8 @@ class Tado extends utils.Adapter {
             await this.manageRoomStatesTadoX(homeId, roomId);
         } catch (error) {
             this.log.error(`Issue at setResumeRoomScheduleTadoX(): '${error}'`);
-            console.error(`Issue at setResumeRoomScheduleTadoX(): '${error}'`);
             if (error instanceof Error) {
-                this.errorHandling(error);
+                await this.errorHandling(error);
             }
         }
     }
@@ -831,9 +1175,8 @@ class Tado extends utils.Adapter {
             await this.manageRoomsTadoX(homeId);
         } catch (error) {
             this.log.error(`Issue at setResumeHomeScheduleTadoX(): '${error}'`);
-            console.error(`Issue at setResumeHomeScheduleTadoX(): '${error}'`);
             if (error instanceof Error) {
-                this.errorHandling(error);
+                await this.errorHandling(error);
             }
         }
     }
@@ -848,9 +1191,8 @@ class Tado extends utils.Adapter {
             await this.manageRoomsTadoX(homeId);
         } catch (error) {
             this.log.error(`Issue at setBoostTadoX(): '${error}'`);
-            console.error(`Issue at setBoostTadoX(): '${error}'`);
             if (error instanceof Error) {
-                this.errorHandling(error);
+                await this.errorHandling(error);
             }
         }
     }
@@ -865,9 +1207,8 @@ class Tado extends utils.Adapter {
             await this.manageRoomsTadoX(homeId);
         } catch (error) {
             this.log.error(`Issue at setAllOffTadoX(): '${error}'`);
-            console.error(`Issue at setAllOffTadoX(): '${error}'`);
             if (error instanceof Error) {
-                this.errorHandling(error);
+                await this.errorHandling(error);
             }
         }
     }
@@ -877,22 +1218,26 @@ class Tado extends utils.Adapter {
      * @param {string} zoneId
      */
     async setClearZoneOverlay(homeId, zoneId) {
+        const url = `/api/v2/homes/${homeId}/zones/${zoneId}/overlay`;
         try {
-            const url = `/api/v2/homes/${homeId}/zones/${zoneId}/overlay`;
-            if ((await isOnline()) == false) {
-                throw new Error('No internet connection detected!');
+            if (!(await this.isOnline())) {
+                this.debugLog(`Skipping ${url} in setClearZoneOverlay(): no internet connection detected`);
+                return;
             }
+
             await this.api.apiCall(url, 'delete');
             this.debugLog(`Called 'DELETE ${url}'`);
-            await jsonExplorer.setLastStartTime();
+
+            await this._safeSetLastStartTime();
             await this.manageZoneStates(homeId, zoneId);
-            this.debugLog('CheckExpire() at clearZoneOverlay() started');
-            jsonExplorer.checkExpire(`${homeId}.Rooms.${zoneId}.overlay.*`);
+
+            this.debugLog('checkExpire() at setClearZoneOverlay() started');
+            await this._safeCheckExpire(`${homeId}.Rooms.${zoneId}.overlay.*`);
         } catch (error) {
-            this.log.error(`Issue at clearZoneOverlay(): '${error}'`);
-            console.error(`Issue at clearZoneOverlay(): '${error}'`);
+            const msg = error instanceof Error ? error.stack || error.message : String(error);
+            this.log.error(`Issue at setClearZoneOverlay(): ${msg}`);
             if (error instanceof Error) {
-                this.errorHandling(error);
+                await this.errorHandling(error);
             }
         }
     }
@@ -917,7 +1262,7 @@ class Tado extends utils.Adapter {
         };
 
         try {
-            if ((await isOnline()) == false) {
+            if (!(await this.isOnline())) {
                 throw new Error('No internet connection detected!');
             }
             let apiResponse = await this.api.apiCall(`/api/v2/devices/${deviceId}/temperatureOffset`, 'put', offset);
@@ -929,9 +1274,8 @@ class Tado extends utils.Adapter {
         } catch (error) {
             let eMsg = `Issue at setTemperatureOffset: '${error}'. Based on body ${JSON.stringify(offset)}`;
             this.log.error(eMsg);
-            console.error(eMsg);
             if (error instanceof Error) {
-                this.errorHandling(error);
+                await this.errorHandling(error);
             }
         }
     }
@@ -954,9 +1298,8 @@ class Tado extends utils.Adapter {
         };
         let apiResponse;
         this.debugLog(`setActiveTimeTable JSON ${JSON.stringify(timeTable)}`);
-        //this.log.info(`Call API 'activeTimetable' for home '${homeId}' and zone '${zoneId}' with body ${JSON.stringify(timeTable)}`);
         try {
-            if ((await isOnline()) == false) {
+            if (!(await this.isOnline())) {
                 throw new Error('No internet connection detected!');
             }
             apiResponse = await this.api.apiCall(`/api/v2/homes/${homeId}/zones/${zoneId}/schedule/activeTimetable`, 'put', timeTable);
@@ -969,9 +1312,8 @@ class Tado extends utils.Adapter {
         } catch (error) {
             let eMsg = `Issue at setActiveTimeTable: '${error}'. Based on body ${JSON.stringify(timeTable)}`;
             this.log.error(eMsg);
-            console.error(eMsg);
             if (error instanceof Error) {
-                this.errorHandling(error);
+                await this.errorHandling(error);
             }
         }
     }
@@ -993,9 +1335,8 @@ class Tado extends utils.Adapter {
         };
         let apiResponse;
         this.debugLog(`homePresence JSON ${JSON.stringify(homeState)}`);
-        //this.log.info(`Call API 'activeTimetable' for home '${homeId}' and zone '${zoneId}' with body ${JSON.stringify(timeTable)}`);
         try {
-            if ((await isOnline()) == false) {
+            if (!(await this.isOnline())) {
                 throw new Error('No internet connection detected!');
             }
             if (homePresence === 'AUTO') {
@@ -1009,9 +1350,8 @@ class Tado extends utils.Adapter {
         } catch (error) {
             let eMsg = `Issue at setPresenceLock: '${error}'. Based on body ${JSON.stringify(homeState)}`;
             this.log.error(eMsg);
-            console.error(eMsg);
             if (error instanceof Error) {
-                this.errorHandling(error);
+                await this.errorHandling(error);
             }
         }
     }
@@ -1087,17 +1427,9 @@ class Tado extends utils.Adapter {
                 return;
             }
 
-            /* Capability Management
-            {"1":{"type":"HEATING","temperatures":{"celsius":{"min":5,"max":25,"step":0.1},"fahrenheit":{"min":41,"max":77,"step":0.1}}}}
-            {"0":{"type":"HOT_WATER","canSetTemperature":true,"temperatures":{"celsius":{"min":30,"max":65,"step":1},"fahrenheit":{"min":86,"max":149,"step":1}}}}
-            {"0":{"type":"HOT_WATER","canSetTemperature":false}}
-            {"1":{"type":"AIR_CONDITIONING","COOL":{"temperatures":{"celsius":{"min":16,"max":30,"step":1},"fahrenheit":{"min":61,"max":86,"step":1}},"fanSpeeds":["AUTO","HIGH","MIDDLE","LOW"],"swings":["OFF","ON"]},"DRY":{"fanSpeeds":["MIDDLE","LOW"],"swings":["OFF","ON"]},"FAN":{"fanSpeeds":["HIGH","MIDDLE","LOW"],"swings":["OFF","ON"]},"HEAT":{"temperatures":{"celsius":{"min":16,"max":30,"step":1},"fahrenheit":{"min":61,"max":86,"step":1}},"fanSpeeds":["AUTO","HIGH","MIDDLE","LOW"],"swings":["OFF","ON"]},"initialStates":{"mode":"COOL","modes":{"COOL":{"temperature":{"celsius":23,"fahrenheit":74},"fanSpeed":"LOW","swing":"OFF"},"DRY":{"fanSpeed":"LOW","swing":"OFF"},"FAN":{"fanSpeed":"LOW","swing":"OFF"},"HEAT":{"temperature":{"celsius":23,"fahrenheit":74},"fanSpeed":"LOW","swing":"OFF"}}}},"3":{"type":"AIR_CONDITIONING","COOL":{"temperatures":{"celsius":{"min":16,"max":30,"step":1},"fahrenheit":{"min":61,"max":86,"step":1}},"fanSpeeds":["AUTO","HIGH","MIDDLE","LOW"],"swings":["OFF","ON"]},"DRY":{"fanSpeeds":["MIDDLE","LOW"],"swings":["OFF","ON"]},"FAN":{"fanSpeeds":["HIGH","MIDDLE","LOW"],"swings":["OFF","ON"]},"HEAT":{"temperatures":{"celsius":{"min":16,"max":30,"step":1},"fahrenheit":{"min":61,"max":86,"step":1}},"fanSpeeds":["AUTO","HIGH","MIDDLE","LOW"],"swings":["OFF","ON"]},"initialStates":{"mode":"COOL","modes":{"COOL":{"temperature":{"celsius":23,"fahrenheit":74},"fanSpeed":"LOW","swing":"OFF"},"DRY":{"fanSpeed":"LOW","swing":"OFF"},"FAN":{"fanSpeed":"LOW","swing":"OFF"},"HEAT":{"temperature":{"celsius":23,"fahrenheit":74},"fanSpeed":"LOW","swing":"OFF"}}}}}
-            {"1":{"type":"AIR_CONDITIONING","HEAT":{"temperatures":{"celsius":{"min":16,"max":32,"step":1},"fahrenheit":{"min":61,"max":90,"step":1}},"fanLevel":["LEVEL2","LEVEL3","AUTO","LEVEL1"],"verticalSwing":["OFF","ON"],"horizontalSwing":["OFF","ON"],"light":["OFF","ON"]},"COOL":{"temperatures":{"celsius":{"min":16,"max":32,"step":1},"fahrenheit":{"min":61,"max":90,"step":1}},"fanLevel":["LEVEL2","LEVEL3","AUTO","LEVEL1"],"verticalSwing":["OFF","ON"],"horizontalSwing":["OFF","ON"],"light":["OFF","ON"]},"DRY":{"temperatures":{"celsius":{"min":16,"max":32,"step":1},"fahrenheit":{"min":61,"max":90,"step":1}},"fanLevel":["LEVEL2","LEVEL3","AUTO","LEVEL1"],"verticalSwing":["OFF","ON"],"horizontalSwing":["OFF","ON"],"light":["OFF","ON"]},"FAN":{"fanLevel":["LEVEL2","LEVEL3","LEVEL1"],"verticalSwing":["OFF","ON"],"horizontalSwing":["OFF","ON"],"light":["OFF","ON"]},"AUTO":{"fanLevel":["LEVEL2","LEVEL3","LEVEL1"],"verticalSwing":["OFF","ON"],"horizontalSwing":["OFF","ON"],"light":["OFF","ON"]},"initialStates":{"mode":"COOL","modes":{"COOL":{"temperature":{"celsius":24,"fahrenheit":76},"fanSpeed":null,"swing":null,"fanLevel":"LEVEL2","verticalSwing":"OFF","horizontalSwing":"OFF"},"HEAT":{"temperature":{"celsius":24,"fahrenheit":76},"fanSpeed":null,"swing":null,"fanLevel":"LEVEL2","verticalSwing":"OFF","horizontalSwing":"OFF"},"DRY":{"temperature":{"celsius":24,"fahrenheit":76},"fanSpeed":null,"swing":null,"fanLevel":"LEVEL2","verticalSwing":"OFF","horizontalSwing":"OFF"},"FAN":{"temperature":null,"fanSpeed":null,"swing":null,"fanLevel":"LEVEL2","verticalSwing":"OFF","horizontalSwing":"OFF"},"AUTO":{"temperature":null,"fanSpeed":null,"swing":null,"fanLevel":"LEVEL2","verticalSwing":"OFF","horizontalSwing":"OFF"}},"light":"ON"}}}
-            */
-            console.log(JSON.stringify(this.roomCapabilities));
+            this.debugLog(`Room capabilities: ${JSON.stringify(this.roomCapabilities)}`);
             if (!this.roomCapabilities || !this.roomCapabilities[zoneId]) {
                 this.log.error(`No room capabilities found for room '${zoneId}'. Capabilities looks like '${JSON.stringify(this.roomCapabilities)}'`);
-                console.log(`No room capabilities found for room '${zoneId}'. Capabilities looks like '${JSON.stringify(this.roomCapabilities)}'`);
                 this.sendSentryWarn('Capabilities for zone not found');
                 return;
             }
@@ -1111,11 +1443,11 @@ class Tado extends utils.Adapter {
             if (type == 'HEATING' && power == 'ON') {
                 let capMinTemp, capMaxTemp;
                 if (this.roomCapabilities[zoneId].temperatures && this.roomCapabilities[zoneId].temperatures.celsius) {
-                    capMinTemp = this.roomCapabilities[zoneId].temperatures.celsius.min; //valid for all heating devices
-                    capMaxTemp = this.roomCapabilities[zoneId].temperatures.celsius.max; //valid for all heating devices
+                    capMinTemp = this.roomCapabilities[zoneId].temperatures.celsius.min;
+                    capMaxTemp = this.roomCapabilities[zoneId].temperatures.celsius.max;
                 }
 
-                if (capMinTemp && capMaxTemp) {
+                if (capMinTemp != undefined && capMaxTemp != undefined) {
                     if (temperature > capMaxTemp || temperature < capMinTemp) {
                         this.log.error(`Temperature of ${temperature}°C outside supported range of ${capMinTemp}°C to ${capMaxTemp}°C`);
                         return;
@@ -1126,15 +1458,15 @@ class Tado extends utils.Adapter {
             }
 
             if (type == 'HOT_WATER' && power == 'ON') {
-                let capCanSetTemperature = this.roomCapabilities[zoneId].canSetTemperature; //valid for hotwater
+                let capCanSetTemperature = this.roomCapabilities[zoneId].canSetTemperature;
                 let capMinTemp, capMaxTemp;
                 if (this.roomCapabilities[zoneId].temperatures && this.roomCapabilities[zoneId].temperatures.celsius) {
-                    capMinTemp = this.roomCapabilities[zoneId].temperatures.celsius.min; //valid for hotwater if canSetTemperature == true
-                    capMaxTemp = this.roomCapabilities[zoneId].temperatures.celsius.max; //valid for hotwater if canSetTemperature == true
+                    capMinTemp = this.roomCapabilities[zoneId].temperatures.celsius.min;
+                    capMaxTemp = this.roomCapabilities[zoneId].temperatures.celsius.max;
                 }
 
                 if (capCanSetTemperature == true) {
-                    if (capMinTemp && capMaxTemp) {
+                    if (capMinTemp != undefined && capMaxTemp != undefined) {
                         if (temperature > capMaxTemp || temperature < capMinTemp) {
                             this.log.error(`Temperature of ${temperature}°C outside supported range of ${capMinTemp}°C to ${capMaxTemp}°C`);
                             return;
@@ -1147,25 +1479,24 @@ class Tado extends utils.Adapter {
 
             if (type == 'AIR_CONDITIONING' && power == 'ON') {
                 if (!this.roomCapabilities[zoneId][acMode]) {
-                    this.log.error(`AC-Mode ${acMode} not supported! Capailities looks like ${JSON.stringify(this.roomCapabilities)}`);
-                    console.log(`AC-Mode ${acMode} in Room ${zoneId} not supported! Capailities looks like ${JSON.stringify(this.roomCapabilities)}`);
+                    this.log.error(`AC-Mode ${acMode} not supported! Capabilities looks like ${JSON.stringify(this.roomCapabilities)}`);
                     this.sendSentryWarn('Capabilities for acMode not found');
                     return;
                 }
                 config.setting.mode = acMode;
                 let capMinTemp, capMaxTemp;
                 if (this.roomCapabilities[zoneId][acMode].temperatures && this.roomCapabilities[zoneId][acMode].temperatures.celsius) {
-                    capMinTemp = this.roomCapabilities[zoneId][acMode].temperatures.celsius.min; //valide v3 & v3+
-                    capMaxTemp = this.roomCapabilities[zoneId][acMode].temperatures.celsius.max; //valide v3 & v3+
+                    capMinTemp = this.roomCapabilities[zoneId][acMode].temperatures.celsius.min;
+                    capMaxTemp = this.roomCapabilities[zoneId][acMode].temperatures.celsius.max;
                 }
-                let capHorizontalSwing = this.roomCapabilities[zoneId][acMode].horizontalSwing; //valide v3+
-                let capVerticalSwing = this.roomCapabilities[zoneId][acMode].verticalSwing; //valide v3+
-                let capFanLevel = this.roomCapabilities[zoneId][acMode].fanLevel; //valide v3+
-                let capFanSpeeds = this.roomCapabilities[zoneId][acMode].fanSpeeds; //valide v3
-                let capSwings = this.roomCapabilities[zoneId][acMode].swings; //valide v3
+                let capHorizontalSwing = this.roomCapabilities[zoneId][acMode].horizontalSwing;
+                let capVerticalSwing = this.roomCapabilities[zoneId][acMode].verticalSwing;
+                let capFanLevel = this.roomCapabilities[zoneId][acMode].fanLevel;
+                let capFanSpeeds = this.roomCapabilities[zoneId][acMode].fanSpeeds;
+                let capSwings = this.roomCapabilities[zoneId][acMode].swings;
                 let capLight = this.roomCapabilities[zoneId][acMode].light;
 
-                if (capMinTemp && capMaxTemp) {
+                if (capMinTemp != undefined && capMaxTemp != undefined) {
                     if (temperature > capMaxTemp || temperature < capMinTemp) {
                         this.log.error(`Temperature of ${temperature}°C outside supported range of ${capMinTemp}°C to ${capMaxTemp}°C`);
                         return;
@@ -1228,38 +1559,37 @@ class Tado extends utils.Adapter {
                 throw new Error('Result of setZoneOverlay is null');
             }
 
+            if (!result.setting || typeof result.setting !== 'object') {
+                result.setting = {};
+            }
             if (result.setting.temperature == null) {
                 result.setting.temperature = {};
                 result.setting.temperature.celsius = null;
                 result.setting.temperature.fahrenheit = null;
             }
-            await jsonExplorer.setLastStartTime();
-            await jsonExplorer.traverseJson(result, `${homeId}.Rooms.${zoneId}.overlay`, true, true, 2);
-            await jsonExplorer.traverseJson(result.setting, `${homeId}.Rooms.${zoneId}.setting`, true, true, 2);
+            await this._safeSetLastStartTime();
+            await this._safeTraverseJson(result, `${homeId}.Rooms.${zoneId}.overlay`, true, true, 2);
+            await this._safeTraverseJson(result.setting, `${homeId}.Rooms.${zoneId}.setting`, true, true, 2);
             this.debugLog('CheckExpire() at setZoneOverlay() started');
-            jsonExplorer.checkExpire(`${homeId}.Rooms.${zoneId}.overlay.*`);
+            await this._safeCheckExpire(`${homeId}.Rooms.${zoneId}.overlay.*`);
         } catch (error) {
-            console.log(`Body: ${JSON.stringify(config)}`);
             this.log.error(`Issue at setZoneOverlay: '${error}'. Based on config ${JSON.stringify(config)}`);
-            console.error(`Issue at setZoneOverlay: '${error}'. Based on config ${JSON.stringify(config)}`);
             if (error instanceof Error) {
-                this.errorHandling(error);
+                await this.errorHandling(error);
             }
         }
     }
 
     /**
      * executes the API call after 750ms. If during this time another call is requested, the timer resets.
-     * To avoid mulitple API calls
+     * To avoid multiple API calls
      *
      * @param {string} homeId
      * @param {string} zoneId
      * @param {object} config
      */
     async setZoneOverlayDebounced(homeId, zoneId, config) {
-        return new Promise((resolve, reject) => {
-            this.debouncedSetZoneOverlay(homeId, zoneId, config, resolve, reject);
-        });
+        return this.debouncedSetZoneOverlay(`${homeId}:${zoneId}`, homeId, zoneId, config);
     }
 
     async _setZoneOverlay(homeId, zoneId, config) {
@@ -1283,19 +1613,18 @@ class Tado extends utils.Adapter {
     async setActivateOpenWindow(homeId, zoneId) {
         try {
             let url = `/api/v2/homes/${homeId}/zones/${zoneId}/state/openWindow/activate`;
-            if ((await isOnline()) == false) {
+            if (!(await this.isOnline())) {
                 throw new Error('No internet connection detected!');
             }
             await this.api.apiCall(url, 'post');
             this.debugLog(`Called 'POST ${url}'`);
-            await jsonExplorer.setLastStartTime();
+            await this._safeSetLastStartTime();
             await this.manageZoneStates(homeId, zoneId);
-            jsonExplorer.checkExpire(`${homeId}.Rooms.${zoneId}.openWindow.*`);
+            await this._safeCheckExpire(`${homeId}.Rooms.${zoneId}.openWindow.*`);
         } catch (error) {
             this.log.error(`Issue at activateOpenWindow(): '${error}'`);
-            console.error(`Issue at activateOpenWindow(): '${error}'`);
             if (error instanceof Error) {
-                this.errorHandling(error);
+                await this.errorHandling(error);
             }
         }
     }
@@ -1308,19 +1637,17 @@ class Tado extends utils.Adapter {
     async setOpenWindowDetectionSettings(homeId, zoneId, config) {
         try {
             let url = `/api/v2/homes/${homeId}/zones/${zoneId}/openWindowDetection`;
-            if ((await isOnline()) == false) {
+            if (!(await this.isOnline())) {
                 throw new Error('No internet connection detected!');
             }
             await this.api.apiCall(url, 'put', config);
-            await jsonExplorer.setLastStartTime();
+            await this._safeSetLastStartTime();
             await this.manageZoneStates(homeId, zoneId);
-            jsonExplorer.checkExpire(`${homeId}.Rooms.${zoneId}.openWindowDetection.*`);
+            await this._safeCheckExpire(`${homeId}.Rooms.${zoneId}.openWindowDetection.*`);
         } catch (error) {
-            console.log(`Body: ${JSON.stringify(config)}`);
             this.log.error(`Issue at setOpenWindowDetectionSettings(): '${error}'`);
-            console.error(`Issue at setOpenWindowDetectionSettings(): '${error}'`);
             if (error instanceof Error) {
-                this.errorHandling(error);
+                await this.errorHandling(error);
             }
         }
     }
@@ -1334,18 +1661,17 @@ class Tado extends utils.Adapter {
     async setChildLock(homeId, zoneId, deviceId, enabled) {
         try {
             let url = `/api/v2/devices/${deviceId}/childLock`;
-            if ((await isOnline()) == false) {
+            if (!(await this.isOnline())) {
                 throw new Error('No internet connection detected!');
             }
             await this.api.apiCall(url, 'put', { childLockEnabled: enabled });
-            await jsonExplorer.setLastStartTime();
+            await this._safeSetLastStartTime();
             await this.manageZoneStates(homeId, zoneId);
-            jsonExplorer.checkExpire(`${homeId}.Rooms.${zoneId}.devices.${deviceId}.childLockEnabled`);
+            await this._safeCheckExpire(`${homeId}.Rooms.${zoneId}.devices.${deviceId}.childLockEnabled`);
         } catch (error) {
             this.log.error(`Issue at setChildLock(): '${error}'`);
-            console.error(`Issue at setChildLock(): '${error}'`);
             if (error instanceof Error) {
-                this.errorHandling(error);
+                await this.errorHandling(error);
             }
         }
     }
@@ -1359,16 +1685,15 @@ class Tado extends utils.Adapter {
             let result = await this.api.apiCall(
                 `https://energy-insights.tado.com/api/homes/${HomeId}/meterReadings`,
                 'post',
-                JSON.stringify(reading),
+                reading,
             );
             this.debugLog(`setReading executed with result ${JSON.stringify(result)}`);
-            await jsonExplorer.sleep(1000);
+            await this._safeSleep(1000);
             await this.create_state(`${HomeId}.meterReadings`, 'meterReadings', JSON.stringify({}));
         } catch (error) {
             this.log.error(`Issue at setReading(): '${error}'`);
-            console.error(`Issue at setReading(): '${error}'`);
             if (error instanceof Error) {
-                this.errorHandling(error);
+                await this.errorHandling(error);
             }
         }
     }
@@ -1380,54 +1705,103 @@ class Tado extends utils.Adapter {
      * @param {string} homeId
      */
     async manageRoomsTadoX(homeId) {
-        let rooms = await this.getRoomsTadoX(homeId);
-        let roomsAndDevices = await this.getRoomsAndDevicesTadoX(homeId);
-        this.debugLog(`Rooms object is ${JSON.stringify(rooms)}`);
-        this.debugLog(`Rooms object is ${JSON.stringify(roomsAndDevices)}`);
-        rooms.boost = false;
-        rooms.resumeScheduleHome = false;
-        rooms.allOff = false;
+        try {
+            const rooms = await this.getRoomsTadoX(homeId);
+            const roomsAndDevices = await this.getRoomsAndDevicesTadoX(homeId);
 
-        for (const i in roomsAndDevices.rooms) {
-            if (rooms[i].boostMode == null) {
-                rooms[i].boostMode = {};
-                rooms[i].boostMode.type = null;
-                rooms[i].boostMode.projectedExpiry = null;
+            if (!Array.isArray(rooms)) {
+                throw new Error(`Invalid rooms response in manageRoomsTadoX for home ${homeId}`);
             }
-            if (rooms[i].manualControlTermination == null) {
-                rooms[i].manualControlTermination = {};
-                rooms[i].manualControlTermination.projectedExpiry = null;
-                rooms[i].manualControlTermination.remainingTimeInSeconds = null;
-                rooms[i].manualControlTermination.controlType = null;
-            } else {
-                rooms[i].manualControlTermination.controlType = rooms[i].manualControlTermination.type;
-                delete rooms[i].manualControlTermination.type;
+            if (!roomsAndDevices || !Array.isArray(roomsAndDevices.rooms)) {
+                throw new Error(`Invalid roomsAndDevices response in manageRoomsTadoX for home ${homeId}`);
             }
-            rooms[i].balanceControl = rooms[i].balanceControl === null ? {} : rooms[i].balanceControl;
-            rooms[i].openWindow = rooms[i].openWindow === null ? {} : rooms[i].openWindow;
-            rooms[i].awayMode = rooms[i].awayMode === null ? {} : rooms[i].awayMode;
-            rooms[i].holidayMode = rooms[i].holidayMode === null ? {} : rooms[i].holidayMode;
-            rooms[i].nextTimeBlock = rooms[i].nextTimeBlock === null ? {} : rooms[i].nextTimeBlock;
-            rooms[i].nextScheduleChange = rooms[i].nextScheduleChange === null ? {} : rooms[i].nextScheduleChange;
-        }
-        this.debugLog(`Modified rooms object is ${JSON.stringify(rooms)}`);
-        await jsonExplorer.traverseJson(rooms, `${homeId}.Rooms`, true, true, 0);
 
-        for (const i in roomsAndDevices.rooms) {
-            let roomId = roomsAndDevices.rooms[i].roomId;
-            //loop devices
-            for (const j in roomsAndDevices.rooms[i].devices) {
-                roomsAndDevices.rooms[i].devices[j].id = roomsAndDevices.rooms[i].devices[j].serialNumber;
+            this.debugLog(`Rooms object is ${JSON.stringify(rooms)}`);
+            this.debugLog(`RoomsAndDevices object is ${JSON.stringify(roomsAndDevices)}`);
+
+            rooms.boost = false;
+            rooms.resumeScheduleHome = false;
+            rooms.allOff = false;
+
+            const roomsById = new Map();
+            for (const room of rooms) {
+                if (room && typeof room === 'object') {
+                    const key = room.id ?? room.roomId;
+                    if (key != undefined) {
+                        roomsById.set(key, room);
+                    }
+                }
             }
-            this.debugLog(`Devices looks like ${JSON.stringify(roomsAndDevices.rooms[i].devices)}`);
-            await jsonExplorer.traverseJson(
-                roomsAndDevices.rooms[i].devices,
-                `${homeId}.Rooms.${roomsAndDevices.rooms[i].roomId}.devices`,
-                true,
-                true,
-                1,
-            );
-            await this.manageRoomStatesTadoX(homeId, roomId);
+
+            for (let i = 0; i < roomsAndDevices.rooms.length; i++) {
+                const devRoom = roomsAndDevices.rooms[i];
+                if (!devRoom || typeof devRoom !== 'object') {
+                    continue;
+                }
+
+                const targetRoom = roomsById.get(devRoom.roomId) ?? rooms[i];
+                if (!targetRoom || typeof targetRoom !== 'object') {
+                    this.log.warn(`No matching room entry found for TadoX roomId ${devRoom.roomId}`);
+                    continue;
+                }
+
+                if (targetRoom.boostMode == null) {
+                    targetRoom.boostMode = {
+                        type: null,
+                        projectedExpiry: null,
+                    };
+                }
+
+                if (targetRoom.manualControlTermination == null) {
+                    targetRoom.manualControlTermination = {
+                        projectedExpiry: null,
+                        remainingTimeInSeconds: null,
+                        controlType: null,
+                    };
+                } else {
+                    targetRoom.manualControlTermination.controlType = targetRoom.manualControlTermination.type;
+                    delete targetRoom.manualControlTermination.type;
+                }
+
+                targetRoom.balanceControl = targetRoom.balanceControl == null ? {} : targetRoom.balanceControl;
+                targetRoom.openWindow = targetRoom.openWindow == null ? {} : targetRoom.openWindow;
+                targetRoom.awayMode = targetRoom.awayMode == null ? {} : targetRoom.awayMode;
+                targetRoom.holidayMode = targetRoom.holidayMode == null ? {} : targetRoom.holidayMode;
+                targetRoom.nextTimeBlock = targetRoom.nextTimeBlock == null ? {} : targetRoom.nextTimeBlock;
+                targetRoom.nextScheduleChange = targetRoom.nextScheduleChange == null ? {} : targetRoom.nextScheduleChange;
+            }
+
+            this.debugLog(`Modified rooms object is ${JSON.stringify(rooms)}`);
+            await this._safeTraverseJson(rooms, `${homeId}.Rooms`, true, true, 0);
+
+            for (const devRoom of roomsAndDevices.rooms) {
+                if (!devRoom || devRoom.roomId == undefined) {
+                    continue;
+                }
+
+                const roomId = devRoom.roomId;
+                const devices = Array.isArray(devRoom.devices) ? devRoom.devices : [];
+
+                for (const device of devices) {
+                    if (device && typeof device === 'object' && device.serialNumber != undefined) {
+                        device.id = device.serialNumber;
+                    }
+                }
+
+                this.debugLog(`Devices looks like ${JSON.stringify(devices)}`);
+                await this._safeTraverseJson(
+                    devices,
+                    `${homeId}.Rooms.${roomId}.devices`,
+                    true,
+                    true,
+                    1,
+                );
+
+                await this.manageRoomStatesTadoX(homeId, roomId);
+            }
+        } catch (error) {
+            this.log.error(`Error in manageRoomsTadoX for home ${homeId}: ${error?.stack || error?.message || error}`);
+            throw error;
         }
     }
 
@@ -1436,37 +1810,48 @@ class Tado extends utils.Adapter {
      * @param {string} roomId
      */
     async manageRoomStatesTadoX(homeId, roomId) {
-        let roomsAndDevices = await this.getroomsAndDevicesTadoX(homeId, roomId);
-        if (roomsAndDevices.boostMode == null) {
-            roomsAndDevices.boostMode = {};
-            roomsAndDevices.boostMode.type = null;
-            roomsAndDevices.boostMode.projectedExpiry = null;
+        try {
+            const roomsAndDevices = await this.getroomsAndDevicesTadoX(homeId, roomId);
+            if (!roomsAndDevices || typeof roomsAndDevices !== 'object') {
+                throw new Error(`Invalid roomsAndDevices response for home ${homeId}, room ${roomId}`);
+            }
+
+            if (roomsAndDevices.boostMode == null) {
+                roomsAndDevices.boostMode = {
+                    type: null,
+                    projectedExpiry: null,
+                };
+            }
+            if (roomsAndDevices.manualControlTermination == null) {
+                roomsAndDevices.manualControlTermination = {
+                    projectedExpiry: null,
+                    remainingTimeInSeconds: null,
+                    controlType: null,
+                };
+            } else {
+                roomsAndDevices.manualControlTermination.controlType = roomsAndDevices.manualControlTermination.type;
+                delete roomsAndDevices.manualControlTermination.type;
+            }
+            roomsAndDevices.balanceControl = roomsAndDevices.balanceControl == null ? {} : roomsAndDevices.balanceControl;
+            roomsAndDevices.openWindow = roomsAndDevices.openWindow == null ? {} : roomsAndDevices.openWindow;
+            roomsAndDevices.awayMode = roomsAndDevices.awayMode == null ? {} : roomsAndDevices.awayMode;
+            roomsAndDevices.holidayMode = roomsAndDevices.holidayMode == null ? {} : roomsAndDevices.holidayMode;
+            roomsAndDevices.nextTimeBlock = roomsAndDevices.nextTimeBlock == null ? {} : roomsAndDevices.nextTimeBlock;
+            roomsAndDevices.nextScheduleChange = roomsAndDevices.nextScheduleChange == null ? {} : roomsAndDevices.nextScheduleChange;
+            roomsAndDevices.resumeScheduleRoom = false;
+
+            this.debugLog(`Modified RoomsAndDevices object is ${JSON.stringify(roomsAndDevices)}`);
+            await this._safeTraverseJson(roomsAndDevices, `${homeId}.Rooms.${roomId}`, true, true, 0);
+        } catch (error) {
+            this.log.error(`Error in manageRoomStatesTadoX for home ${homeId}, room ${roomId}: ${error?.stack || error?.message || error}`);
+            throw error;
         }
-        if (roomsAndDevices.manualControlTermination == null) {
-            roomsAndDevices.manualControlTermination = {};
-            roomsAndDevices.manualControlTermination.projectedExpiry = null;
-            roomsAndDevices.manualControlTermination.remainingTimeInSeconds = null;
-            roomsAndDevices.manualControlTermination.controlType = null;
-        } else {
-            roomsAndDevices.manualControlTermination.controlType = roomsAndDevices.manualControlTermination.type;
-            delete roomsAndDevices.manualControlTermination.type;
-        }
-        roomsAndDevices.balanceControl = roomsAndDevices.balanceControl == null ? {} : roomsAndDevices.balanceControl;
-        roomsAndDevices.openWindow = roomsAndDevices.openWindow == null ? {} : roomsAndDevices.openWindow;
-        roomsAndDevices.awayMode = roomsAndDevices.awayMode == null ? {} : roomsAndDevices.awayMode;
-        roomsAndDevices.holidayMode = roomsAndDevices.holidayMode == null ? {} : roomsAndDevices.holidayMode;
-        roomsAndDevices.nextTimeBlock = roomsAndDevices.nextTimeBlock == null ? {} : roomsAndDevices.nextTimeBlock;
-        roomsAndDevices.nextScheduleChange = roomsAndDevices.nextScheduleChange == null ? {} : roomsAndDevices.nextScheduleChange;
-        roomsAndDevices.resumeScheduleRoom = false;
-        this.debugLog(`Modified RoomsAndDevices object is ${JSON.stringify(roomsAndDevices)}`);
-        await jsonExplorer.traverseJson(roomsAndDevices, `${homeId}.Rooms.${roomId}`, true, true, 0);
     }
 
     async refreshData() {
-        const now = new Date().getTime();
+        const now = Date.now();
         let step = 'start';
-        //outdated = now - this.lastupdate > ONEHOUR;
-        //check outdate status for all objects
+
         for (const key in outdated) {
             if (Object.prototype.hasOwnProperty.call(outdated, key)) {
                 outdated[key].isOutdated = now - outdated[key].lastUpdate > outdated[key].intervall;
@@ -1479,22 +1864,25 @@ class Tado extends utils.Adapter {
         }
 
         try {
-            // Get Basic data needed for all other querys and store to global variable
+            // Get Basic data needed for all other queries and store to global variable
             step = 'getMeData';
             if (this.getMeData == null) {
                 this.getMeData = await this.getMe();
             }
             this.debugLog(`GetMe result: ${JSON.stringify(this.getMeData)}`);
-            if (!this.getMeData) {
-                throw new Error('getMe_data was null');
+            if (!this.getMeData || !Array.isArray(this.getMeData.homes)) {
+                throw new Error('getMe_data was null or missing homes');
             }
-            //set timestamp for 'Online'-state
-            await jsonExplorer.setLastStartTime();
+            // set timestamp for 'Online'-state
+            await this._safeSetLastStartTime();
 
-            for (const i in this.getMeData.homes) {
-                let homeId = String(this.getMeData.homes[i].id);
-                this.manageWriteJsonRespons(homeId, 'Stage_01_GetMe_Data', this.getMeData);
-                this.setObjectAsync(homeId, {
+            for (const home of this.getMeData.homes) {
+                if (!home || home.id == undefined) {
+                    continue;
+                }
+                const homeId = String(home.id);
+                await this.manageWriteJsonRespons(homeId, 'Stage_01_GetMe_Data', this.getMeData);
+                await this.setObjectNotExistsAsync(homeId, {
                     type: 'folder',
                     common: {
                         name: homeId,
@@ -1503,20 +1891,20 @@ class Tado extends utils.Adapter {
                 });
 
                 step = 'DoHome';
-                await this.manageHome(homeId); //API Call only needed once, because data is static
+                await this.manageHome(homeId);
 
                 step = 'manageMobileDevices';
                 if (outdated[step].isOutdated) {
                     outdated[step].lastUpdate = now;
                     await this.manageMobileDevices(homeId);
-                    jsonExplorer.checkExpire(`${homeId}.Mobile_Devices.*`);
+                    await this._safeCheckExpire(`${homeId}.Mobile_Devices.*`);
                 }
 
                 step = 'manageWeather';
                 if (outdated[step].isOutdated) {
                     outdated[step].lastUpdate = now;
                     await this.manageWeather(homeId);
-                    jsonExplorer.checkExpire(`${homeId}.Weather.*`);
+                    await this._safeCheckExpire(`${homeId}.Weather.*`);
                 }
 
                 step = 'manageZones';
@@ -1525,80 +1913,73 @@ class Tado extends utils.Adapter {
                 } else {
                     await this.manageZones(homeId);
                 }
-                jsonExplorer.checkExpire(`${homeId}.Rooms.*.setting.*`);
-                jsonExplorer.checkExpire(`${homeId}.Rooms.*.termination.*`);
-                jsonExplorer.checkExpire(`${homeId}.Rooms.*.*Window*.*`);
-                jsonExplorer.checkExpire(`${homeId}.Rooms.*.nextScheduleChange.*`);
-                jsonExplorer.checkExpire(`${homeId}.Rooms.*.nextTimeBlock.*`);
+                await this._safeCheckExpire(`${homeId}.Rooms.*.setting.*`);
+                await this._safeCheckExpire(`${homeId}.Rooms.*.termination.*`);
+                await this._safeCheckExpire(`${homeId}.Rooms.*.*Window*.*`);
+                await this._safeCheckExpire(`${homeId}.Rooms.*.nextScheduleChange.*`);
+                await this._safeCheckExpire(`${homeId}.Rooms.*.nextTimeBlock.*`);
 
                 step = 'manageHomeState';
                 if (outdated[step].isOutdated) {
                     outdated[step].lastUpdate = now;
                     await this.manageHomeState(homeId);
-                    jsonExplorer.checkExpire(`${homeId}.Home.state.*`);
+                    await this._safeCheckExpire(`${homeId}.Home.state.*`);
                 }
             }
 
-            if (conn_state === undefined || conn_state === null) {
-                return;
-            }
-
-            if (conn_state.val === false) {
+            if (conn_state && conn_state.val === false) {
                 this.log.info(`Initialisation finished, connected to Tado cloud service refreshing every ${this.intervall_time / 1000} seconds`);
-                this.setState('info.connection', true, true);
+                await this.setState('info.connection', true, true);
             }
 
-            // Clear running timer
             if (polling) {
                 this.clearTimeout(polling);
                 polling = null;
             }
-            // timer
             polling = this.setTimeout(() => {
                 this.connect();
             }, this.intervall_time);
             this.retryCount = 0;
-            //this.log.info(`${numberOfCalls.calls} API calls since start.`);
         } catch (error) {
             this.retryCount = this.retryCount + 1;
             let retryDelay = 60 * this.retryCount;
             let eMsg = `Error in data refresh at step ${step}: ${error}`;
             this.log.error(eMsg);
-            console.error(eMsg);
             if (error instanceof Error) {
-                this.errorHandling(error);
+                await this.errorHandling(error);
             }
 
             if (this.retryCount <= 20) {
                 this.log.error(`Disconnected from Tado cloud service ..., retry in ${retryDelay} seconds !`);
-                this.setState('info.connection', false, true);
-                // retry connection
+                await this.setState('info.connection', false, true);
+                if (polling) {
+                    this.clearTimeout(polling);
+                    polling = null;
+                }
                 polling = this.setTimeout(() => {
+                    this.getMeData = null;
+                    this.homeData = null;
+                    this.roomCapabilities = {};
                     for (let key in outdated) {
-                        this.getMeData = null;
-                        this.homeData = null;
-                        this.roomCapabilities = {};
-                        outdated[key].lastUpdate = 0; //reset all lastUpdate to 0 to force refresh of all data
+                        outdated[key].lastUpdate = 0;
                     }
                     this.connect();
                 }, retryDelay * 1000);
             } else {
                 this.log.error(`Retry limit reached! No further retries.`);
-                this.setState('info.connection', false, true);
+                await this.setState('info.connection', false, true);
             }
         }
     }
 
     async connect() {
         try {
-            if ((await isOnline()) == false) {
+            if (!(await this.isOnline())) {
                 this.log.warn(`No internet connection detected. Retry in ${this.intervall_time / 1000} seconds.`);
-                // Clear running timer
                 if (polling) {
                     this.clearTimeout(polling);
                     polling = null;
                 }
-                // timer
                 polling = this.setTimeout(() => {
                     this.connect();
                 }, this.intervall_time);
@@ -1607,16 +1988,15 @@ class Tado extends utils.Adapter {
 
             this.debugLog('Internet connection detected. Everything fine!');
 
-            if (!this.accessToken.token.refresh_token) {
+            if (!this.accessToken?.token?.refresh_token) {
                 this.log.error(`Adapter not running! No token configured. Go to adapter's config page and execute Step 1 and Step 2`);
                 return;
             }
             await this.refreshData();
         } catch (error) {
             this.log.error(`Issue at DoConnect(): ${error}`);
-            console.error(`Issue at DoConnect(): ${error}`);
             if (error instanceof Error) {
-                this.errorHandling(error);
+                await this.errorHandling(error);
             }
         }
     }
@@ -1625,9 +2005,11 @@ class Tado extends utils.Adapter {
      * @param {string} homeId
      */
     async manageHome(homeId) {
-        // Get additional basic data for all homes
         if (this.homeData === null) {
             this.homeData = await this.getHome(homeId);
+            if (this.homeData == null || typeof this.homeData !== 'object') {
+                throw new Error('home_data is null');
+            }
             await this.create_state(`${homeId}.meterReadings`, 'meterReadings', JSON.stringify({}));
             if (this.homeData.generation == 'LINE_X') {
                 this.isTadoX = true;
@@ -1637,14 +2019,11 @@ class Tado extends utils.Adapter {
             }
         }
         this.debugLog(`Home_data Result: ${JSON.stringify(this.homeData)}`);
-        if (this.homeData == null) {
-            throw new Error('home_data is null');
-        }
         if (!this.isTadoX) {
             this.homeData.masterswitch = '';
         }
-        this.manageWriteJsonRespons(homeId, 'Stage_02_HomeData', this.homeData);
-        await jsonExplorer.traverseJson(this.homeData, `${homeId}.Home`, true, true, 0);
+        await this.manageWriteJsonRespons(homeId, 'Stage_02_HomeData', this.homeData);
+        await this._safeTraverseJson(this.homeData, `${homeId}.Home`, true, true, 0);
     }
 
     /**
@@ -1656,25 +2035,25 @@ class Tado extends utils.Adapter {
             throw new Error('weather_data is null');
         }
         this.debugLog(`Weather_data Result: ${JSON.stringify(weather_data)}`);
-        this.manageWriteJsonRespons(homeId, 'Stage_04_Weather', weather_data);
-        await jsonExplorer.traverseJson(weather_data, `${homeId}.Weather`, true, true, 0);
+        await this.manageWriteJsonRespons(homeId, 'Stage_04_Weather', weather_data);
+        await this._safeTraverseJson(weather_data, `${homeId}.Weather`, true, true, 0);
     }
 
     /**
      * @param {string} homeId
      * @param {string} zoneId
      * @param {string} deviceId
-     * @param {object} offset
+     * @param {object} [offset]
      */
     async manageTemperatureOffset(homeId, zoneId, deviceId, offset = null) {
         if (offset == null) {
             offset = await this.getTemperatureOffset(deviceId);
         }
         this.debugLog(`Offset Result for DeviceID '${deviceId}': ${JSON.stringify(offset)}`);
-        if (offset == null) {
+        if (offset == null || typeof offset !== 'object') {
             throw new Error('offset is null');
         }
-        this.manageWriteJsonRespons(homeId, `Stage_12_Offset_${homeId}`, offset);
+        await this.manageWriteJsonRespons(homeId, `Stage_12_Offset_${homeId}`, offset);
         if (offset.celsius != undefined) {
             offset.offsetCelsius = offset.celsius;
         }
@@ -1683,7 +2062,7 @@ class Tado extends utils.Adapter {
         }
         delete offset.celsius;
         delete offset.fahrenheit;
-        await jsonExplorer.traverseJson(offset, `${homeId}.Rooms.${zoneId}.devices.${deviceId}.offset`, true, true, 2);
+        await this._safeTraverseJson(offset, `${homeId}.Rooms.${zoneId}.devices.${deviceId}.offset`, true, true, 2);
     }
 
     /**
@@ -1695,54 +2074,89 @@ class Tado extends utils.Adapter {
             throw new Error('MobileDevices_data is null');
         }
         this.debugLog(`MobileDevices_data Result: ${JSON.stringify(this.MobileDevices_data)}`);
-        this.manageWriteJsonRespons(homeId, 'Stage_06_MobileDevicesData', this.MobileDevices_data);
-        await jsonExplorer.traverseJson(this.MobileDevices_data, `${homeId}.Mobile_Devices`, true, true, 0);
+        await this.manageWriteJsonRespons(homeId, 'Stage_06_MobileDevicesData', this.MobileDevices_data);
+        await this._safeTraverseJson(this.MobileDevices_data, `${homeId}.Mobile_Devices`, true, true, 0);
     }
 
     /**
      * @param {string} homeId
      */
     async manageZones(homeId) {
-        if (outdated['manageZones'].isOutdated) {
-            outdated['manageZones'].lastUpdate = new Date().getTime();
-            this.zonesData = await this.getZones(homeId);
-        }
-        let zones_data = structuredClone(this.zonesData);
-        this.debugLog(`Zones_data Result: ${JSON.stringify(zones_data)}`);
-        if (zones_data == null) {
-            throw new Error('Zones_data is null');
-        }
-        this.manageWriteJsonRespons(homeId, 'Stage_08_ZonesData', zones_data);
+        try {
+            if (outdated?.['manageZones']?.isOutdated) {
+                outdated['manageZones'].lastUpdate = Date.now();
+                this.zonesData = await this.getZones(homeId);
+            }
 
-        //Search for DeviceIDs to get Offset
-        for (const j in zones_data) {
-            for (const k in zones_data[j]) {
-                for (const l in zones_data[j][k]) {
-                    let zoneId = zones_data[j].id;
-                    let deviceId = zones_data[j][k][l].serialNo;
-                    if (deviceId != undefined) {
-                        this.debugLog(`DeviceID for offset found: ${JSON.stringify(zones_data[j][k][l].serialNo)}`);
-                        zones_data[j][k][l].id = zones_data[j][k][l].serialNo;
-                        if (zones_data[j][k][l].duties.includes(`ZONE_LEADER`) && outdated['manageTemperatureOffset'].isOutdated) {
-                            outdated['manageTemperatureOffset'].lastUpdate = new Date().getTime();
-                            await this.manageTemperatureOffset(homeId, zoneId, deviceId);
+            if (this.zonesData == null) {
+                throw new Error('Zones_data is null or undefined');
+            }
+
+            const zones_data = structuredClone(this.zonesData);
+            this.debugLog(`Zones_data Result: ${JSON.stringify(zones_data)}`);
+
+            await this.manageWriteJsonRespons(homeId, 'Stage_08_ZonesData', zones_data);
+
+            if (Array.isArray(zones_data)) {
+                for (let j = 0; j < zones_data.length; j++) {
+                    const zone = zones_data[j];
+                    if (!zone || typeof zone !== 'object') {
+                        continue;
+                    }
+
+                    const zoneId = zone.id;
+
+                    for (const k of Object.keys(zone)) {
+                        const sub = zone[k];
+                        if (!sub || typeof sub !== 'object') {
+                            continue;
+                        }
+
+                        for (const l of Object.keys(sub)) {
+                            const item = sub[l];
+                            if (!item || typeof item !== 'object') {
+                                continue;
+                            }
+
+                            const deviceId = item.serialNo;
+                            if (deviceId != undefined) {
+                                this.debugLog(`DeviceID for offset found: ${JSON.stringify(deviceId)}`);
+                                item.id = deviceId;
+
+                                if (
+                                    Array.isArray(item.duties) &&
+                                    item.duties.includes('ZONE_LEADER') &&
+                                    outdated?.['manageTemperatureOffset']?.isOutdated
+                                ) {
+                                    outdated['manageTemperatureOffset'].lastUpdate = Date.now();
+                                    await this.manageTemperatureOffset(homeId, zoneId, deviceId);
+                                }
+                            }
                         }
                     }
+
+                    if (zone.openWindowDetection && typeof zone.openWindowDetection === 'object') {
+                        zone.openWindowDetection.openWindowDetectionEnabled = zone.openWindowDetection.enabled;
+                        delete zone.openWindowDetection.enabled;
+                    }
+                }
+
+                await this._safeTraverseJson(zones_data, `${homeId}.Rooms`, true, true, 0);
+
+                for (let i = 0; i < zones_data.length; i++) {
+                    const zoneId = zones_data[i]?.id;
+                    if (zoneId == undefined) {
+                        continue;
+                    }
+                    await this.manageZoneStates(homeId, zoneId);
+                    await this.manageCapabilities(homeId, zoneId);
+                    await this.manageAwayConfiguration(homeId, zoneId);
+                    await this.manageTimeTables(homeId, zoneId);
                 }
             }
-            // Change `enabled` to `openWindowDetectionEnabled`
-            zones_data[j].openWindowDetection.openWindowDetectionEnabled = zones_data[j].openWindowDetection.enabled;
-            delete zones_data[j].openWindowDetection.enabled;
-        }
-
-        await jsonExplorer.traverseJson(zones_data, `${homeId}.Rooms`, true, true, 0);
-
-        for (const i in zones_data) {
-            let zoneId = zones_data[i].id;
-            await this.manageZoneStates(homeId, zoneId);
-            await this.manageCapabilities(homeId, zoneId);
-            await this.manageAwayConfiguration(homeId, zoneId);
-            await this.manageTimeTables(homeId, zoneId);
+        } catch (error) {
+            this.log.error(`Error in manageZones for home ${homeId}: ${error?.stack || error?.message || error}`);
+            throw error;
         }
     }
 
@@ -1751,27 +2165,41 @@ class Tado extends utils.Adapter {
      * @param {string} zoneId
      */
     async manageZoneStates(homeId, zoneId) {
-        let ZonesState_data = await this.getZoneState(homeId, zoneId);
-        if (ZonesState_data == null) {
-            throw new Error('ZonesState_data is null');
-        }
-        this.debugLog(`ZoneStates_data result for room '${zoneId}' is ${JSON.stringify(ZonesState_data)}`);
+        try {
+            const ZonesState_data = await this.getZoneState(homeId, zoneId);
+            if (ZonesState_data == null || typeof ZonesState_data !== 'object') {
+                throw new Error(`ZonesState_data is null or invalid for home ${homeId}, zone ${zoneId}`);
+            }
 
-        if (ZonesState_data.setting.temperature === null) {
-            ZonesState_data.setting.temperature = {};
-            ZonesState_data.setting.temperature.celsius = null; //add states to be subsribed
-            ZonesState_data.setting.temperature.fahrenheit = null;
-        }
-        ZonesState_data.overlay = ZonesState_data.overlay === null ? {} : ZonesState_data.overlay;
-        ZonesState_data.openWindow = ZonesState_data.openWindow === null ? {} : ZonesState_data.openWindow;
-        ZonesState_data.preparation = ZonesState_data.preparation === null ? {} : ZonesState_data.preparation;
-        ZonesState_data.nextScheduleChange = ZonesState_data.nextScheduleChange === null ? {} : ZonesState_data.nextScheduleChange;
-        ZonesState_data.nextTimeBlock = ZonesState_data.nextTimeBlock === null ? {} : ZonesState_data.nextTimeBlock;
+            this.debugLog(`ZoneStates_data result for room '${zoneId}' is ${JSON.stringify(ZonesState_data)}`);
 
-        this.manageWriteJsonRespons(homeId, `Stage_09_ZoneStates_data_${zoneId}`, ZonesState_data);
-        ZonesState_data.overlayClearZone = false;
-        ZonesState_data.activateOpenWindow = false;
-        await jsonExplorer.traverseJson(ZonesState_data, `${homeId}.Rooms.${zoneId}`, true, true, 2);
+            if (!ZonesState_data.setting || typeof ZonesState_data.setting !== 'object') {
+                ZonesState_data.setting = {};
+            }
+
+            if (ZonesState_data.setting.temperature == null) {
+                ZonesState_data.setting.temperature = {
+                    celsius: null,
+                    fahrenheit: null,
+                };
+            }
+
+            ZonesState_data.overlay = ZonesState_data.overlay == null ? {} : ZonesState_data.overlay;
+            ZonesState_data.openWindow = ZonesState_data.openWindow == null ? {} : ZonesState_data.openWindow;
+            ZonesState_data.preparation = ZonesState_data.preparation == null ? {} : ZonesState_data.preparation;
+            ZonesState_data.nextScheduleChange = ZonesState_data.nextScheduleChange == null ? {} : ZonesState_data.nextScheduleChange;
+            ZonesState_data.nextTimeBlock = ZonesState_data.nextTimeBlock == null ? {} : ZonesState_data.nextTimeBlock;
+
+            await this.manageWriteJsonRespons(homeId, `Stage_09_ZoneStates_data_${zoneId}`, ZonesState_data);
+
+            ZonesState_data.overlayClearZone = false;
+            ZonesState_data.activateOpenWindow = false;
+
+            await this._safeTraverseJson(ZonesState_data, `${homeId}.Rooms.${zoneId}`, true, true, 2);
+        } catch (error) {
+            this.log.error(`Error in manageZoneStates for home ${homeId}, zone ${zoneId}: ${error?.stack || error?.message || error}`);
+            throw error;
+        }
     }
 
     /**
@@ -1790,33 +2218,38 @@ class Tado extends utils.Adapter {
         }
         this.roomCapabilities[zoneId] = capabilities_data;
         this.debugLog(`Capabilities_data result for room '${zoneId}' is ${JSON.stringify(capabilities_data)}`);
-        this.manageWriteJsonRespons(homeId, `Stage_09_Capabilities_data_${zoneId}`, capabilities_data);
-        await jsonExplorer.traverseJson(capabilities_data, `${homeId}.Rooms.${zoneId}.capabilities`, true, true, 2);
+        await this.manageWriteJsonRespons(homeId, `Stage_09_Capabilities_data_${zoneId}`, capabilities_data);
+        await this._safeTraverseJson(capabilities_data, `${homeId}.Rooms.${zoneId}.capabilities`, true, true, 2);
     }
 
     /**
      * @param {string} homeId
      * @param {string} zoneId
-     * @param {object} timeTablesDataInput
+     * @param {object} [timeTablesDataInput]
      */
     async manageTimeTables(homeId, zoneId, timeTablesDataInput = null) {
+        let zoneTimeTables;
         if (timeTablesDataInput != null) {
-            this.timeTablesData = timeTablesDataInput;
+            zoneTimeTables = structuredClone(timeTablesDataInput);
+            this.timeTablesData[zoneId] = zoneTimeTables;
         } else {
-            if (outdated['manageTimeTables'].isOutdated) {
-                outdated['manageTimeTables'].lastUpdate = new Date().getTime();
-                this.timeTablesData = await this.getTimeTables(homeId, zoneId);
+            if (outdated['manageTimeTables'].isOutdated || !this.timeTablesData[zoneId]) {
+                outdated['manageTimeTables'].lastUpdate = Date.now();
+                this.timeTablesData[zoneId] = await this.getTimeTables(homeId, zoneId);
             }
+            zoneTimeTables = structuredClone(this.timeTablesData[zoneId]);
         }
-        if (this.timeTablesData == null) {
+        if (zoneTimeTables == null || typeof zoneTimeTables !== 'object') {
             throw new Error('TimeTables_data is null');
         }
-        this.timeTablesData.tt_id = this.timeTablesData.id;
-        delete this.timeTablesData.id;
-        this.debugLog(`ZoneOverlay_data Result: ${JSON.stringify(this.timeTablesData)}`);
-        this.manageWriteJsonRespons(homeId, `Stage_13_TimeTables_${zoneId}`, this.timeTablesData);
-        this.debugLog(`Timetable for room ${zoneId} is ${JSON.stringify(this.timeTablesData)}`);
-        await jsonExplorer.traverseJson(this.timeTablesData, `${homeId}.Rooms.${zoneId}.timeTables`, true, true, 2);
+        if (zoneTimeTables.id != undefined) {
+            zoneTimeTables.tt_id = zoneTimeTables.id;
+            delete zoneTimeTables.id;
+        }
+        this.debugLog(`ZoneOverlay_data Result: ${JSON.stringify(zoneTimeTables)}`);
+        await this.manageWriteJsonRespons(homeId, `Stage_13_TimeTables_${zoneId}`, zoneTimeTables);
+        this.debugLog(`Timetable for room ${zoneId} is ${JSON.stringify(zoneTimeTables)}`);
+        await this._safeTraverseJson(zoneTimeTables, `${homeId}.Rooms.${zoneId}.timeTables`, true, true, 2);
     }
 
     /**
@@ -1824,16 +2257,17 @@ class Tado extends utils.Adapter {
      * @param {string} zoneId
      */
     async manageAwayConfiguration(homeId, zoneId) {
-        if (outdated['manageAwayConfiguration'].isOutdated) {
-            outdated['manageAwayConfiguration'].lastUpdate = new Date().getTime();
-            this.awayConfigurationData = await this.getAwayConfiguration(homeId, zoneId);
+        if (outdated['manageAwayConfiguration'].isOutdated || !this.awayConfigurationData[zoneId]) {
+            outdated['manageAwayConfiguration'].lastUpdate = Date.now();
+            this.awayConfigurationData[zoneId] = await this.getAwayConfiguration(homeId, zoneId);
         }
-        if (this.awayConfigurationData == null) {
+        const awayConfig = this.awayConfigurationData[zoneId];
+        if (awayConfig == null) {
             throw new Error('AwayConfiguration_data is null');
         }
-        this.debugLog(`AwayConfiguration_data Result: ${JSON.stringify(this.awayConfigurationData)}`);
-        this.manageWriteJsonRespons(homeId, `Stage_10_AwayConfiguration_${zoneId}`, this.awayConfigurationData);
-        await jsonExplorer.traverseJson(this.awayConfigurationData, `${homeId}.Rooms.${zoneId}.awayConfig`, true, true, 2);
+        this.debugLog(`AwayConfiguration_data Result: ${JSON.stringify(awayConfig)}`);
+        await this.manageWriteJsonRespons(homeId, `Stage_10_AwayConfiguration_${zoneId}`, awayConfig);
+        await this._safeTraverseJson(awayConfig, `${homeId}.Rooms.${zoneId}.awayConfig`, true, true, 2);
     }
 
     /**
@@ -1845,7 +2279,7 @@ class Tado extends utils.Adapter {
         try {
             if (this.log.level == 'debug' || this.log.level == 'silly') {
                 this.debugLog(`JSON data written for ${state_name} with values: ${JSON.stringify(value)}`);
-                this.debugLog(`HomeId ${homeId} name: ${state_name}${state_name} value ${JSON.stringify(value)}`);
+                this.debugLog(`HomeId ${homeId} name: ${state_name} value ${JSON.stringify(value)}`);
 
                 await this.setObjectNotExistsAsync(`${homeId}._JSON_response`, {
                     type: 'device',
@@ -1858,16 +2292,15 @@ class Tado extends utils.Adapter {
             }
         } catch (error) {
             this.log.error(`Issue at DoWriteJsonRespons(): '${error}'`);
-            console.error(`Issue at DoWriteJsonRespons(): '${error}'`);
             if (error instanceof Error) {
-                this.errorHandling(error);
+                await this.errorHandling(error);
             }
         }
     }
 
     /**
      * @param {string} homeId
-     * @param {object} homeStateData
+     * @param {object} [homeStateData]
      */
     async manageHomeState(homeId, homeStateData = null) {
         if (homeStateData == null) {
@@ -1877,8 +2310,8 @@ class Tado extends utils.Adapter {
             throw new Error('homeState_data is null');
         }
         this.debugLog(`HomeState_data Result: ${JSON.stringify(homeStateData)}`);
-        this.manageWriteJsonRespons(homeId, 'Stage_11_HomeState', homeStateData);
-        await jsonExplorer.traverseJson(homeStateData, `${homeId}.Home.state`, true, true, 1);
+        await this.manageWriteJsonRespons(homeId, 'Stage_11_HomeState', homeStateData);
+        await this._safeTraverseJson(homeStateData, `${homeId}.Home.state`, true, true, 1);
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -1915,9 +2348,8 @@ class Tado extends utils.Adapter {
             }
         } catch (error) {
             this.log.error(`Issue at getAllPowerSwitches(): ${error}`);
-            console.error(`Issue at getAllPowerSwitches(): ${error}`);
             if (error instanceof Error) {
-                this.errorHandling(error);
+                await this.errorHandling(error);
             }
         }
     }
@@ -1927,78 +2359,107 @@ class Tado extends utils.Adapter {
     //////////////////////////////////////////////////////////////////////
     async refreshToken() {
         const id = `#${Math.floor(Math.random() * 1000)}#`;
-        const expires_at = new Date(this.accessToken.token.expires_at);
-        if (this.refreshTokenInProgress == false) {
-            //check for expire only if refreshToken is not in progress
-            this.shouldRefreshToken =
-                expires_at.getTime() - new Date().getTime() < TOKEN_EXPIRATION_WINDOW * 1000 || this.accessToken.token.expires_at == undefined;
-            //this.shouldRefreshToken = true; //for testing only
-            this.debugLog(`Need to refreshT is ${this.shouldRefreshToken} as expire time is ${expires_at}`);
-        } else {
-            this.debugLog(`RefreshT in progress, therfore I just wait until refresh is done... [${id}]`);
-            let i = 0;
-            while (this.refreshTokenInProgress && this.shouldRefreshToken) {
-                //waiting until refreshToken is finished
-                this.debugLog(`Waiting for refreshT to be finished... [${id} / ${i}]`);
-                await this.sleep(500);
-                this.debugLog(`Waiting done! [${id} / ${i}]`);
-                i++;
-                if (i > 10) {
-                    break;
-                }
-            }
+
+        if (this.refreshTokenPromise) {
+            this.debugLog(`RefreshT in progress, therefore I just wait until refresh is done... [${id}]`);
+            return await this.refreshTokenPromise;
         }
 
-        return new Promise((resolve, reject) => {
-            if (this.shouldRefreshToken) {
-                this.refreshTokenInProgress = true;
-                this.debugLog(`RefreshT started [${id}]`);
-                let uri = `/token?client_id=${CLIENT_ID}&grant_type=refresh_token&refresh_token=${this.accessToken.token.refresh_token}`;
-                this.log.debug(`Uri for refresh token is ${uri}`);
-                axiosInstanceToken
-                    .post(uri, { timeout: 10000 })
-                    .then(async responseRaw => {
-                        let result = await this.manageNewToken(responseRaw.data);
-                        this.debugLog(`RefreshT done [${id}]`);
-                        resolve(result);
-                        this.shouldRefreshToken = false;
-                        this.refreshTokenInProgress = false;
-                    })
-                    .catch(error => {
-                        if (error?.response?.data) {
-                            if (error?.response?.data?.error) {
-                                console.error(`RefreshT error is: ${error.response.data.error}`);
-                                this.log.error(`Refresh-Token error is: ${error.response.data.error}`);
-                                if (error.response.data.error.includes('invalid_grant')) {
-                                    this.log.warn('If this error happens again, re-create token in adapter settings by starting with step 1');
-                                }
-                            } else {
-                                console.error(`${error} with response ${JSON.stringify(error.response.data)}`);
-                                this.log.error(`${error} with response ${JSON.stringify(error.response.data)}`);
-                            }
-                        }
-                        this.refreshTokenInProgress = false;
-                        reject(error);
-                    });
-            } else {
-                resolve(this.accessToken);
-            }
-        });
+        const rawExpiresAt = this.accessToken?.token?.expires_at;
+        const expires_at = rawExpiresAt != undefined ? new Date(rawExpiresAt) : null;
+        const isExpiringSoon =
+            rawExpiresAt == undefined ||
+            !expires_at ||
+            Number.isNaN(expires_at.getTime()) ||
+            expires_at.getTime() - Date.now() < TOKEN_EXPIRATION_WINDOW * 1000;
+
+        this.shouldRefreshToken = isExpiringSoon;
+        this.debugLog(`Need to refreshT is ${this.shouldRefreshToken} as expire time is ${expires_at}`);
+
+        if (!this.shouldRefreshToken) {
+            return this.accessToken;
+        }
+
+        this.refreshTokenInProgress = true;
+        this.debugLog(`RefreshT started [${id}]`);
+
+        const refreshTokenValue = this.accessToken?.token?.refresh_token;
+        const uri = `/token?client_id=${encodeURIComponent(CLIENT_ID)}&grant_type=refresh_token&refresh_token=${encodeURIComponent(refreshTokenValue)}`;
+        this.log.debug(`Uri for refresh token is /token?client_id=${encodeURIComponent(CLIENT_ID)}&grant_type=refresh_token&refresh_token=***`);
+
+        this.refreshTokenPromise = this._executeTokenRefresh(uri, id);
+
+        try {
+            return await this.refreshTokenPromise;
+        } finally {
+            this.refreshTokenInProgress = false;
+            this.refreshTokenPromise = null;
+        }
     }
 
     /**
-     * @param {{ access_token: any; expires_in: number; refresh_token: any; }} responseData
+     * @param {string} uri
+     * @param {string} id
+     */
+    async _executeTokenRefresh(uri, id) {
+        try {
+            const responseRaw = await axiosInstanceToken.post(uri, null, { timeout: TOKEN_API_TIMEOUT });
+            const result = await this.manageNewToken(responseRaw.data);
+            this.shouldRefreshToken = false;
+            this.debugLog(`RefreshT done [${id}]`);
+            return result;
+        } catch (error) {
+            const responseData = error?.response?.data;
+            if (responseData?.error) {
+                this.log.error(`Refresh-Token error is: ${responseData.error}`);
+                if (String(responseData.error).includes('invalid_grant')) {
+                    this.log.warn('If this error happens again, re-create token in adapter settings by starting with step 1');
+                }
+            } else if (responseData) {
+                this.log.error(`${error} with response ${JSON.stringify(responseData)}`);
+            } else {
+                this.log.error(`RefreshT failed: ${error?.message || error}`);
+            }
+            throw error;
+        }
+    }
+
+    /**
+     * @param {{ access_token: any; expires_in?: number; expires_at?: any; refresh_token?: any; }} responseData
      */
     async manageNewToken(responseData) {
-        this.log.debug(`Response data from refresh t_o_k_e_n is ${JSON.stringify(responseData)}`);
-        this.debugLog('ManageT startet');
+        if (!responseData || !responseData.access_token) {
+            throw new Error('Invalid token response received in manageNewToken');
+        }
+
+        this.log.debug(`Response data from refresh token is ${JSON.stringify(responseData)}`);
+        this.debugLog('ManageT started');
+
+        if (!this.accessToken) {
+            this.accessToken = {};
+        }
+        if (!this.accessToken.token) {
+            this.accessToken.token = {};
+        }
+
         this.accessToken.token.access_token = responseData.access_token;
-        let expires_atMs = responseData.expires_in * 1000 + new Date().getTime();
-        this.accessToken.token.expires_at = new Date(expires_atMs);
-        this.accessToken.token.refresh_token = responseData.refresh_token;
+
+        if (typeof responseData.expires_in === 'number' && !Number.isNaN(responseData.expires_in)) {
+            const expires_atMs = responseData.expires_in * 1000 + Date.now();
+            this.accessToken.token.expires_at = new Date(expires_atMs);
+        } else if (responseData.expires_at != undefined) {
+            this.accessToken.token.expires_at = new Date(responseData.expires_at);
+        }
+
+        // Preserve existing refresh_token if the refresh response omits it
+        if (responseData.refresh_token != undefined) {
+            this.accessToken.token.refresh_token = responseData.refresh_token;
+        }
+
         this.log.debug(`New accessT is ${JSON.stringify(this.accessToken)}`);
         await this.updateTokenSetForAdapter(this.accessToken);
         this.debugLog('ManageT done');
+
         return this.accessToken;
     }
 
@@ -2006,11 +2467,21 @@ class Tado extends utils.Adapter {
      * @param {any} tokenSet
      */
     async updateTokenSetForAdapter(tokenSet) {
-        await this.extendObject(`_config`, {
-            native: {
-                tokenSet,
-            },
-        });
+        try {
+            const configObj = await this.getObjectAsync('_config');
+            if (!configObj) {
+                this.log.warn('Object "_config" not found before saving tokenSet; attempting extendObject anyway');
+            }
+
+            await this.extendObject('_config', {
+                native: {
+                    tokenSet,
+                },
+            });
+        } catch (error) {
+            this.log.error(`Failed to persist tokenSet to _config: ${error?.message || error}`);
+            throw error;
+        }
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -2019,13 +2490,44 @@ class Tado extends utils.Adapter {
 
     /**
      * @param {number} waitingTimeMin
-     * @param {number} waitingTimeMax
+     * @param {number} [waitingTimeMax]
      */
     async sleep(waitingTimeMin, waitingTimeMax = waitingTimeMin) {
         let ms = Math.round(Math.random() * (waitingTimeMax - waitingTimeMin) + waitingTimeMin);
         this.debugLog(`Waiting time is ${ms}ms`);
-        await jsonExplorer.sleep(ms);
+        await this._safeSleep(ms);
         return;
+    }
+
+    /**
+     * Safely sleeps using a native timer (avoiding external promise cancellation races).
+     *
+     * @param {number} ms
+     */
+    async _safeSleep(ms) {
+        await new Promise(resolve => this.setTimeout(resolve, ms));
+    }
+
+    /**
+     * Safely calls jsonExplorer.setLastStartTime and catches async/cancellation rejections.
+     */
+    async _safeSetLastStartTime() {
+        try {
+            if (typeof jsonExplorer?.setLastStartTime !== 'function') {
+                return;
+            }
+            const res = jsonExplorer.setLastStartTime();
+            if (res && typeof res.then === 'function') {
+                await res;
+            }
+        } catch (error) {
+            const msg = error instanceof Error ? error.stack || error.message : String(error);
+            if (msg.includes('onCancel handler was attached after the promise settled')) {
+                this.debugLog(`Suppressed jsonExplorer promise race on setLastStartTime(): ${msg}`);
+                return;
+            }
+            this.log.warn(`Issue during setLastStartTime(): ${msg}`);
+        }
     }
 
     /**
@@ -2035,11 +2537,104 @@ class Tado extends utils.Adapter {
      */
     async create_state(state, name, value) {
         this.debugLog(`Create_state called for state '${state}' and name '${name}' with value '${value}'`);
-        const intervall_time = this.config.intervall * 4;
-        if (value != undefined) {
-            jsonExplorer.stateSetCreate(state, name, value, intervall_time);
+        if (value === undefined || value === null || !state) {
+            return;
+        }
+
+        const interval = Number(this.config?.standard) || Number(this.config?.intervall) || 60;
+        const intervall_time = interval * 4;
+
+        try {
+            await this._safeStateSetCreate(state, name, value, intervall_time);
+        } catch (error) {
+            this.log.error(`Error in create_state for '${state}': ${error?.stack || error?.message || error}`);
         }
     }
+
+    /**
+     * Safely calls jsonExplorer.stateSetCreate and catches async/cancellation rejections.
+     *
+     * @param {string} stateId
+     * @param {string} name
+     * @param {any} value
+     * @param {number} [expireTime]
+     */
+    async _safeStateSetCreate(stateId, name, value, expireTime) {
+        try {
+            if (typeof jsonExplorer?.stateSetCreate !== 'function') {
+                return;
+            }
+            const res =
+                expireTime !== undefined
+                    ? jsonExplorer.stateSetCreate(stateId, name, value, expireTime)
+                    : jsonExplorer.stateSetCreate(stateId, name, value);
+            if (res && typeof res.then === 'function') {
+                await res;
+            }
+        } catch (error) {
+            const msg = error instanceof Error ? error.stack || error.message : String(error);
+            if (msg.includes('onCancel handler was attached after the promise settled')) {
+                this.debugLog(`Suppressed jsonExplorer promise race on stateSetCreate('${stateId}'): ${msg}`);
+                return;
+            }
+            throw error;
+        }
+    }
+
+    /**
+     * Safely calls jsonExplorer.checkExpire so transient promise/cancellation issues do not crash the adapter.
+     *
+     * @param {string} pattern
+     */
+    async _safeCheckExpire(pattern) {
+        try {
+            if (typeof jsonExplorer?.checkExpire !== 'function') {
+                return;
+            }
+            const res = jsonExplorer.checkExpire(pattern);
+            if (res && typeof res.then === 'function') {
+                await res;
+            }
+        } catch (error) {
+            const msg = error instanceof Error ? error.stack || error.message : String(error);
+            if (msg.includes('onCancel handler was attached after the promise settled')) {
+                this.debugLog(`Suppressed jsonExplorer promise race on checkExpire('${pattern}'): ${msg}`);
+                return;
+            }
+            this.log.warn(`Issue during checkExpire('${pattern}'): ${msg}`);
+        }
+    }
+
+    /**
+     * Safely calls jsonExplorer.traverseJson so transient promise/cancellation issues do not crash the adapter.
+     *
+     * @param {any} obj
+     * @param {string} path
+     * @param {boolean} [write]
+     * @param {boolean} [deleteStates]
+     * @param {number} [level]
+     */
+    async _safeTraverseJson(obj, path, write = true, deleteStates = true, level = 0) {
+        try {
+            if (typeof jsonExplorer?.traverseJson !== 'function') {
+                return;
+            }
+            const res = jsonExplorer.traverseJson(obj, path, write, deleteStates, level);
+            if (res && typeof res.then === 'function') {
+                await res;
+            }
+        } catch (error) {
+            const msg = error instanceof Error ? error.stack || error.message : String(error);
+            if (msg.includes('onCancel handler was attached after the promise settled')) {
+                this.debugLog(`Suppressed jsonExplorer promise race on traverseJson('${path}'): ${msg}`);
+                return;
+            }
+            this.log.warn(`Issue during traverseJson('${path}'): ${msg}`);
+        }
+    }
+
+
+
     /**
      * @param {Error} errorObject
      */
@@ -2077,8 +2672,7 @@ class Tado extends utils.Adapter {
                 }
             }
         } catch (error) {
-            console.log(error);
-            this.log.error(`${error}at errorHandling()`);
+            this.log.error(`${error} at errorHandling()`);
         }
     }
 
@@ -2098,7 +2692,6 @@ class Tado extends utils.Adapter {
             }
         } catch (error) {
             this.log.error(`${error} at sendSentryWarn()`);
-            console.log(error);
         }
     }
 
@@ -2107,7 +2700,6 @@ class Tado extends utils.Adapter {
      */
     debugLog(message) {
         this.log.debug(message);
-        console.log(message);
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -2222,7 +2814,7 @@ class Tado extends utils.Adapter {
 
 /**
  * @param {string | number | boolean} valueToBoolean
- * @returns {boolean} return a boolean value
+ * @returns {boolean}
  */
 function toBoolean(valueToBoolean) {
     return valueToBoolean === true || valueToBoolean === 'true';
@@ -2232,7 +2824,7 @@ function toBoolean(valueToBoolean) {
  * @param {ioBroker.State | null | undefined} state
  * @param {T} defaultValue
  * @param {(val: any) => T} [processFunc]
- * @returns {T} returns the value to the given state or the default value if the state is null or undefined
+ * @returns {T}
  * @template T
  */
 function getStateValue(state, defaultValue, processFunc) {
